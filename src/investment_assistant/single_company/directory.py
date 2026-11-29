@@ -138,15 +138,15 @@ def _import(db, rows, digest, *, seed=False):
     if prior and len(rows) < prior * .8:
         raise ValueError("Suspiciously shrinking directory; last good import retained")
     active = set()
+    existing = {(row["ticker"], row["exchange"]): row for row in db.execute(
+        "SELECT * FROM securities WHERE status='active'").fetchall()}
+    issuers, securities, coverage, mappings = [], [], [], []
     for cik, name, ticker, exchange in rows:
         if ticker in {"SPY", "XLK"}:
             continue  # Existing benchmark identities, never operating-company candidates.
         issuer = f"sec-{cik}"
-        db.execute("INSERT INTO issuers(issuer_id,cik,name,reference_source,reference_time) "
-                   "VALUES(?,?,?,?,?) ON CONFLICT(issuer_id) DO UPDATE SET name=excluded.name,"
-                   "reference_time=excluded.reference_time", (issuer, cik, name, SOURCE, now))
-        old = db.execute("SELECT * FROM securities WHERE ticker=? AND exchange=? AND status='active'",
-                         (ticker, exchange)).fetchone()
+        issuers.append((issuer, cik, name, SOURCE, now))
+        old = existing.get((ticker, exchange))
         if old and old["issuer_id"] != issuer:
             # Ticker reuse requires explicit review, never move old data to a new issuer.
             raise ValueError("Listing identity changed; identity review required")
@@ -155,15 +155,19 @@ def _import(db, rows, digest, *, seed=False):
         active.add(sid)
         if sid == PILOT:
             name = "NVIDIA"  # Preserve the archived pilot identity and frozen evaluation hash.
-        db.execute("INSERT INTO securities(security_id,issuer_id,ticker,name,exchange,currency,"
+        securities.append((sid, issuer, ticker, name, exchange, None, normalized(ticker),
+                           normalized(name), "NVDA" if sid == PILOT else sid, SOURCE, now))
+        coverage.append((sid, "Reference identity only; instrument, currency and provider mapping need review"))
+        mappings.append((sid, MARKET, None, now, "Default US market; sector unreviewed"))
+    db.executemany("INSERT INTO issuers(issuer_id,cik,name,reference_source,reference_time) "
+                   "VALUES(?,?,?,?,?) ON CONFLICT(issuer_id) DO UPDATE SET name=excluded.name,"
+                   "reference_time=excluded.reference_time", issuers)
+    db.executemany("INSERT INTO securities(security_id,issuer_id,ticker,name,exchange,currency,"
                    "ticker_norm,name_norm,storage_key,source,effective_from) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
-                   "ON CONFLICT(security_id) DO UPDATE SET name=excluded.name,name_norm=excluded.name_norm",
-                   (sid, issuer, ticker, name, exchange, None, normalized(ticker), normalized(name),
-                    "NVDA" if sid == PILOT else sid, SOURCE, now))
-        db.execute("INSERT OR IGNORE INTO analysis_coverage(security_id,eligibility_reason) VALUES(?,?)",
-                   (sid, "Reference identity only; instrument, currency and provider mapping need review"))
-        db.execute("INSERT OR IGNORE INTO benchmark_mappings VALUES(?,?,?,?,?)",
-                   (sid, MARKET, None, now, "Default US market; sector unreviewed"))
+                   "ON CONFLICT(security_id) DO UPDATE SET name=excluded.name,name_norm=excluded.name_norm", securities)
+    db.executemany("INSERT INTO analysis_coverage(security_id,eligibility_reason) VALUES(?,?) "
+                   "ON CONFLICT DO NOTHING", coverage)
+    db.executemany("INSERT INTO benchmark_mappings VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING", mappings)
     for old in db.execute("SELECT security_id FROM securities WHERE source=? AND status='active'",
                           (SOURCE,)).fetchall():
         if old[0] not in active:
@@ -274,7 +278,7 @@ class Directory:
             where += " AND c.price=1 AND s.instrument_type='operating_company'"
         if filter == "saved":
             saved = tuple(saved)[:200]
-            where += " AND s.security_id IN (" + ",".join("?" for _ in saved) + ")"
+            where += (" AND s.security_id IN (" + ",".join("?" for _ in saved) + ")") if saved else " AND 1=0"
         sql = ("SELECT s.security_id,s.ticker,s.name,s.exchange,s.currency,s.share_class,s.instrument_type,"
                "c.price,c.template,c.last_snapshot_id,c.eligibility_reason,"
                "CASE WHEN s.ticker_norm=? THEN 0 WHEN substr(s.ticker_norm,1,length(?))=? THEN 1 "
@@ -286,15 +290,16 @@ class Directory:
                "ORDER BY rank,s.ticker_norm,s.exchange,s.security_id LIMIT ? OFFSET ?")
         # Arguments follow select ranking, saved filter, then search predicate.
         params = [q, q, q, q, q] + (list(saved) if filter == "saved" else []) + [q, len(q), q, q, q, limit + 1, offset]
-        with self._search_lock:
-            if self._reader is None:
+        with self._search_lock, self.store.connect() as transaction:
+            if self._reader is None and not self.store.database.is_postgres:
                 self._reader = sqlite3.connect(self.store.path, timeout=15, check_same_thread=False)
                 self._reader.row_factory = sqlite3.Row
                 self._reader.execute("PRAGMA query_only=ON")
                 self._reader.execute("PRAGMA cache_size=-16384")
-            db = self._reader
+            db = transaction if self.store.database.is_postgres else self._reader
             rows = [dict(r) for r in db.execute(sql, params)]
-            counts = db.execute("SELECT COUNT(*),SUM(c.last_snapshot_id IS NOT NULL),SUM(c.template=1) "
+            counts = db.execute("SELECT COUNT(*),SUM(CASE WHEN c.last_snapshot_id IS NOT NULL THEN 1 ELSE 0 END),"
+                                "SUM(CASE WHEN c.template=1 THEN 1 ELSE 0 END) "
                                 "FROM securities s JOIN analysis_coverage c USING(security_id) "
                                 "WHERE s.status='active' AND s.instrument_type!='benchmark'").fetchone()
             imported = db.execute("SELECT imported_at FROM directory_imports ORDER BY imported_at DESC LIMIT 1").fetchone()
@@ -327,7 +332,10 @@ class Directory:
                 if not row or row.get("currency") != "USD" or row.get("type") != "Common Stock":
                     continue
                 now = utc_now()
-                db.execute("INSERT OR REPLACE INTO provider_symbols VALUES(?,?,?,?,?,?,?)",
+                db.execute("INSERT INTO provider_symbols VALUES(?,?,?,?,?,?,?) "
+                           "ON CONFLICT(security_id,provider,effective_from) DO UPDATE SET "
+                           "provider_symbol=excluded.provider_symbol,provider_exchange=excluded.provider_exchange,"
+                           "verification_status=excluded.verification_status,verified_at=excluded.verified_at",
                            (security["security_id"], "twelve", row["symbol"], row["exchange"], "verified", now, now))
                 db.execute("UPDATE securities SET currency='USD',instrument_type='operating_company' WHERE security_id=?",
                            (security["security_id"],))
