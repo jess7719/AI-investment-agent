@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -67,6 +68,8 @@ def render_sections(markdown):
 
 def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_factory=None,
                chart_service=None, search_provider=None, scenario_source=None) -> FastAPI:
+    # Load .env before constructing either store so both use the same backend.
+    Settings.from_environment()
     store = WorkspaceStore(root)
     workflow = Workflow(store, research_factory, reasoner_factory)
     charts = chart_service or ChartService()
@@ -85,14 +88,23 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
                 yield
         finally:
             app.state.company_directory.close()
+            store.database.close()
         executor.shutdown(wait=False, cancel_futures=True)
 
     app = FastAPI(title="Research & Learning", docs_url=None, redoc_url=None,
                   openapi_url=None, lifespan=lifespan)
     app.state.store, app.state.workflow, app.state.csrf = store, workflow, csrf
+
+    @app.get("/healthz")
+    def healthz():
+        with store.connection() as db:
+            db.execute("SELECT 1").fetchone()
+        with app.state.company_store.connect() as db:
+            db.execute("SELECT 1").fetchone()
+        return {"status": "ok", "database": "postgresql" if store.database.is_postgres else "sqlite"}
     app.add_middleware(
         TrustedHostMiddleware,
-        allowed_hosts=[
+        allowed_hosts=os.getenv("FIELDNOTE_ALLOWED_HOSTS", "").split(",") if os.getenv("FIELDNOTE_ALLOWED_HOSTS") else [
             "localhost",
             "127.0.0.1",
             "[::1]",
@@ -118,7 +130,8 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
             "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
-        response.set_cookie("workspace_csrf", csrf, httponly=True, samesite="strict")
+        response.set_cookie("workspace_csrf", csrf, httponly=True, samesite="strict",
+                            secure=request.url.scheme == "https")
         return response
 
     @app.exception_handler(ValueError)

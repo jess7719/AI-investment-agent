@@ -113,7 +113,7 @@ def reserve_credit(store, provider, weight=1):
                 raise ProviderDeferred("Provider credit budget unavailable; configure reviewed account limits", retry)
         for bucket in (day, minute):
             db.execute("INSERT INTO provider_credits VALUES(?,?,?) ON CONFLICT(provider,day) "
-                       "DO UPDATE SET used=used+excluded.used", (provider, bucket, weight))
+                       "DO UPDATE SET used=provider_credits.used+excluded.used", (provider, bucket, weight))
 
 
 def work_one(store, base_config, *, client=None):

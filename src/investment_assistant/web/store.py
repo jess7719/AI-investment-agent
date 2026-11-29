@@ -1,15 +1,15 @@
-"""Private SQLite state, report versions, and durable single-submission jobs."""
+"""Private database state, report versions, and durable single-submission jobs."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
-import sqlite3
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
+
+from investment_assistant.database import Database
 
 
 def digest(value: object) -> str:
@@ -21,13 +21,16 @@ def now() -> str:
 
 
 class WorkspaceStore:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, database_url=None):
         self.root = root
         self.path = root / "profiles" / "workspace.sqlite3"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.database = Database(self.path, "workspace", database_url=database_url)
         with self.connection() as db:
-            db.executescript("""
-                PRAGMA journal_mode=WAL;
+            if self.database.is_postgres:
+                db.execute("BEGIN IMMEDIATE")
+            else:
+                db.execute("PRAGMA journal_mode=WAL")
+            schema = """
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS preparations
                     (id TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -38,18 +41,15 @@ class WorkspaceStore:
                     (id TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS notes
                     (id TEXT PRIMARY KEY, report_id TEXT NOT NULL, value TEXT NOT NULL);
-            """)
-        os.chmod(self.path, 0o600)
+            """
+            if self.database.is_postgres:
+                schema = schema.replace("id TEXT PRIMARY KEY", "entry_order BIGINT GENERATED ALWAYS AS IDENTITY, id TEXT PRIMARY KEY")
+            db.executescript(schema)
+        if not self.database.is_postgres:
+            os.chmod(self.path, 0o600)
 
-    @contextmanager
     def connection(self):
-        db = sqlite3.connect(self.path, timeout=15)
-        db.row_factory = sqlite3.Row
-        try:
-            yield db
-            db.commit()
-        finally:
-            db.close()
+        return self.database.connection()
 
     def get(self, key: str, default=None):
         with self.connection() as db:
@@ -58,12 +58,14 @@ class WorkspaceStore:
 
     def set(self, key: str, value):
         with self.connection() as db:
-            db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, json.dumps(value)))
+            db.execute("INSERT INTO settings(key,value) VALUES (?,?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
 
     def put(self, table: str, value: dict):
         assert table in {"preparations", "reports"}
         with self.connection() as db:
-            db.execute(f"INSERT OR REPLACE INTO {table} VALUES (?,?)",
+            db.execute(f"INSERT INTO {table}(id,value) VALUES (?,?) "
+                       "ON CONFLICT(id) DO UPDATE SET value=excluded.value",
                        (value["id"], json.dumps(value)))
 
     def read(self, table: str, identity: str):
@@ -75,7 +77,8 @@ class WorkspaceStore:
     def all(self, table: str):
         assert table in {"jobs", "reports", "notes"}
         with self.connection() as db:
-            rows = db.execute(f"SELECT value FROM {table} ORDER BY rowid DESC").fetchall()
+            ordering = "entry_order" if self.database.is_postgres else "rowid"
+            rows = db.execute(f"SELECT value FROM {table} ORDER BY {ordering} DESC").fetchall()
         return [json.loads(row[0]) for row in rows]
 
     def claim(self, preparation: dict) -> tuple[dict, bool]:
@@ -89,7 +92,7 @@ class WorkspaceStore:
             job = {"id": uuid4().hex, "preparation_id": preparation["id"],
                    "fingerprint": preparation["fingerprint"], "ticker": preparation["ticker"],
                    "status": "queued", "created_at": now(), "message": "Waiting to generate."}
-            db.execute("INSERT INTO jobs VALUES (?,?,?,?)",
+            db.execute("INSERT INTO jobs(id,fingerprint,status,value) VALUES (?,?,?,?)",
                        (job["id"], job["fingerprint"], job["status"], json.dumps(job)))
             return job, True
 
@@ -112,16 +115,18 @@ class WorkspaceStore:
         note = {"id": identity, "report_id": report_id, "section": section,
                 "text": text, "included": included, "updated_at": now()}
         with self.connection() as db:
-            db.execute("INSERT OR REPLACE INTO notes VALUES (?,?,?)",
+            db.execute("INSERT INTO notes(id,report_id,value) VALUES (?,?,?) "
+                       "ON CONFLICT(id) DO UPDATE SET report_id=excluded.report_id,value=excluded.value",
                        (identity, report_id, json.dumps(note)))
         return note
 
     def import_reports(self):
         """Keep legacy Markdown readable before onboarding; immutable copies live in SQLite."""
-        known = {(r.get("source_path"), digest(r["markdown"])) for r in self.all("reports")}
+        known = {((r.get("source_path") or "").replace("\\", "/"), digest(r["markdown"]))
+                 for r in self.all("reports")}
         for path in sorted((self.root / "reports").glob("*/*.md")):
             content = path.read_text(encoding="utf-8", errors="replace")
-            relative = str(path.relative_to(self.root))
+            relative = path.relative_to(self.root).as_posix()
             if (relative, digest(content)) in known:
                 continue
             identity = digest([relative, content])

@@ -205,7 +205,8 @@ def test_same_ticker_multiple_exchanges_uses_selected_security_key(store):
         store.security_key("AAPL")
 
 
-def test_opt_in_scheduling_queues_recent_analysis_and_never_directory_only_entries(store):
+def test_opt_in_scheduling_queues_recent_analysis_and_never_directory_only_entries(store, monkeypatch):
+    monkeypatch.setattr("investment_assistant.single_company.storage.utc_now", lambda: NOW.isoformat())
     store.save_snapshot(PILOT, {"company": CONFIG.identity, "as_of": "2026-11-05", "input_versions": {}, "data_status": "partial"})
     jobs = enqueue_recent(store, NOW)
     assert len(jobs) == 1 and get_job(store, jobs[0])["security_id"] == PILOT
