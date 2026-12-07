@@ -128,7 +128,7 @@ async function selectCompany(sid, push = false) {
     if (data.security_id !== selected) throw new Error('Report identity mismatch. Please retry.');
     main.innerHTML = data.html;
     preferences.set('equity-lens-last', sid);
-    document.title = `${main.querySelector('h1')?.textContent || 'Company'} · Company analysis · Fieldnotes`;
+    document.title = `${main.querySelector('h1')?.textContent || 'Company'} · Company analysis · EquitySift`;
     updateSave(); renderChart(); watchJob(data.job);
   } catch (error) {
     if (token === selectionToken && error.name !== 'AbortError') {
