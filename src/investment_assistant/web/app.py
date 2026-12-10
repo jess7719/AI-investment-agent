@@ -24,6 +24,7 @@ from datetime import date
 from investment_assistant.domain.assets import asset_profile_for
 from investment_assistant.services.news_service import TICKER_PATTERN
 from investment_assistant.web.charts import ChartService
+from investment_assistant.web.login import Login
 from investment_assistant.web.profile import STEPS, UNKNOWN, validate_answers
 from investment_assistant.web.store import WorkspaceStore
 from investment_assistant.web.workflow import HORIZONS, PRESETS, SECTIONS, Workflow, preferences
@@ -70,6 +71,7 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
                chart_service=None, search_provider=None, scenario_source=None) -> FastAPI:
     # Load .env before constructing either store so both use the same backend.
     Settings.from_environment()
+    login = Login.from_environment()
     store = WorkspaceStore(root)
     workflow = Workflow(store, research_factory, reasoner_factory)
     charts = chart_service or ChartService()
@@ -115,7 +117,12 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
 
     @app.middleware("http")
     async def privacy(request: Request, call_next):
-        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        if login is None and request.headers.get("x-equitysift-require-login") == "1":
+            if request.url.path != "/healthz":
+                return JSONResponse({"detail": "Sign-in is temporarily unavailable."},
+                                    status_code=503, headers={"Cache-Control": "no-store"})
+        is_login = login is not None and request.url.path == "/login"
+        if not is_login and request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = request.headers.get("origin")
             same_origin = not origin or origin == f"{request.url.scheme}://{request.headers.get('host')}"
             if (not same_origin or request.headers.get("x-csrf-token") != csrf
@@ -123,13 +130,14 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
                 return JSONResponse({"detail": "Reload the workspace and try again."}, status_code=403)
             if int(request.headers.get("content-length", "0")) > 65536:
                 return JSONResponse({"detail": "Request is too large."}, status_code=413)
-        response = await call_next(request)
+        response = (await login.protect(request, call_next, templates)
+                    if login is not None else await call_next(request))
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Content-Security-Policy"] = (
+        response.headers.setdefault("Content-Security-Policy", (
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-            "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+            "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"))
         response.set_cookie("workspace_csrf", csrf, httponly=True, samesite="strict",
                             secure=request.url.scheme == "https")
         return response

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · EquitySift</title>
+  <link rel="stylesheet" href="/static/login.css">
+</head>
+<body>
+  <main>
+    <h1>Sign in to EquitySift</h1>
+    {% if message %}<p role="alert">{{ message }}</p>{% endif %}
+    <form method="post" action="/login">
+      <input type="hidden" name="next" value="{{ destination }}">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <div class="g-recaptcha" data-sitekey="{{ site_key }}" data-error-callback="verificationUnavailable"></div>
+      <p id="verification-outage" role="alert" hidden>Verification is temporarily unavailable. Please reload and try again.</p>
+      <noscript>Enable JavaScript and reload to complete verification.</noscript>
+      <button type="submit">Sign in</button>
+    </form>
+  </main>
+  <script nonce="{{ nonce }}">
+    function verificationUnavailable() {
+      document.getElementById("verification-outage").hidden = false;
+    }
+    const script = document.createElement("script");
+    script.src = "https://www.google.com/recaptcha/api.js";
+    script.addEventListener("error", verificationUnavailable);
+    document.head.append(script);
+  </script>
+</body>
+</html>
