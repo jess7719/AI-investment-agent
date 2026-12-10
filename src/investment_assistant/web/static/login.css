@@ -1,0 +1,28 @@
+body {
+  background: #f4f7f5;
+  color: #172b22;
+  font: 1rem system-ui, sans-serif;
+  margin: 0;
+}
+main {
+  box-sizing: border-box;
+  max-width: 26rem;
+  margin: 8vh auto;
+  padding: 1rem;
+}
+form {
+  display: grid;
+  gap: .75rem;
+}
+input, button {
+  box-sizing: border-box;
+  font: inherit;
+  padding: .65rem;
+}
+button {
+  background: #184f39;
+  color: white;
+  border: 0;
+  border-radius: .25rem;
+  cursor: pointer;
+}
