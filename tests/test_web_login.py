@@ -356,6 +356,14 @@ def test_privacy_controls(email_login):
     assert context() == {"goal": "Learning"}
     assert post("onboarding", action="skip").is_success
     assert context() == {}
+    directory = post("securities/search")
+    sid = directory.json()["items"][0]["security_id"]
+    result = post("securities/search", filter="saved", saved=[sid])
+    assert [item["security_id"] for item in result.json()["items"]] == [sid]
+    assert not result.request.url.query
+    assert post("securities/search", filter="saved").json()["items"] == []
+    assert post("securities/search", saved=[sid] * 201).status_code == 422
+    assert client.post("/api/securities/search", json={}).status_code == 403
     assert post("account/delete", confirm="NO").status_code == 403
     assert post("account/delete", confirm="DELETE").is_success
     client.cookies.set(COOKIE, old)

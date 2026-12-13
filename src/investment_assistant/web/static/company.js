@@ -69,11 +69,16 @@ async function loadDirectory(append = false) {
   const token = ++directoryToken;
   directoryLoading = true; more.disabled = true;
   directoryStatus.textContent = append ? 'Loading more companies…' : 'Searching local directory…';
-  const params = new URLSearchParams({q: search.value, filter: filter.value, limit: '50'});
-  if (filter.value === 'saved') params.set('saved', saved.join(','));
-  if (append) params.set('cursor', cursor);
+  const query = {q: search.value, filter: filter.value, limit: 50};
+  if (filter.value === 'saved') query.saved = saved;
+  if (append) query.cursor = cursor;
   try {
-    const response = await fetch(`/api/securities?${params}`, {signal: directoryAbort.signal});
+    const response = await fetch('/api/securities/search', {
+      method: 'POST', signal: directoryAbort.signal,
+      headers: {'Content-Type': 'application/json',
+        'X-CSRF-Token': document.querySelector('meta[name="csrf-token"]').content},
+      body: JSON.stringify(query)
+    });
     if (!response.ok) throw new Error();
     const data = await response.json();
     if (token !== directoryToken) return;
