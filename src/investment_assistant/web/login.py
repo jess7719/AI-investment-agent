@@ -67,7 +67,9 @@ class Login:
         try:
             value = self.sessions.loads(request.cookies.get(COOKIE, ""), max_age=SESSION_AGE)
             if isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value):
-                return value
+                with self.magic.store.connection() as db:
+                    if db.execute("SELECT 1 FROM email_accounts WHERE id=?", (value,)).fetchone():
+                        return value
         except BadData:
             return None
 

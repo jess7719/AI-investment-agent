@@ -36,6 +36,8 @@
       <label for="email">Email address</label>
       <input id="email" name="email" type="email" autocomplete="email" maxlength="254" required>
       <small>New here? Confirm your email to create a private workspace.</small>
+      <p>Google reCAPTCHA checks for automated sign-ins. It may use cookies and receive your IP address and browser information.</p>
+      <button type="button" id="load-security">Load Google verification</button>
       <div class="g-recaptcha" data-sitekey="{{ site_key }}" data-error-callback="verificationUnavailable"></div>
       <p id="verification-outage" role="alert" hidden>Verification is temporarily unavailable. Please reload and try again.</p>
       <noscript>Enable JavaScript and reload to complete verification.</noscript>
@@ -45,10 +47,13 @@
     function verificationUnavailable() {
       document.getElementById("verification-outage").hidden = false;
     }
-    const script = document.createElement("script");
+    document.getElementById("load-security").addEventListener("click", event => {
+      event.currentTarget.hidden = true;
+      const script = document.createElement("script");
     script.src = "https://www.google.com/recaptcha/api.js";
     script.addEventListener("error", verificationUnavailable);
-    document.head.append(script);
+      document.head.append(script);
+    }, {once: true});
   </script>
   {% endif %}
   </main>

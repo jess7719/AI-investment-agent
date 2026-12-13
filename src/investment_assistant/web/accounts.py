@@ -101,3 +101,24 @@ def recover_private_jobs(store):
         owners = db.execute("SELECT DISTINCT owner FROM private_items WHERE kind='jobs'").fetchall()
     for owner in owners:
         PrivateStore(store, owner[0]).recover_jobs()
+
+
+def erase_workspace(store):
+    """Serialize with job claims. A signed cookie alone cannot recreate this ID."""
+    import shutil
+
+    with store.connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT address FROM email_accounts WHERE id=?", (store.owner,)).fetchone()
+        if not row:
+            raise LookupError("Account unavailable")
+        jobs = db.execute("SELECT value FROM private_items WHERE owner=? AND kind='jobs'",
+                          (store.owner,)).fetchall()
+        if any(json.loads(job[0])["status"] in {"queued", "running"} for job in jobs):
+            raise ValueError("Wait for report generation to finish.")
+        if store.root.exists():
+            shutil.rmtree(store.root)
+        db.execute("DELETE FROM private_items WHERE owner=?", (store.owner,))
+        db.execute("DELETE FROM login_links WHERE address=?", (row[0],))
+        db.execute("DELETE FROM login_requests WHERE address=?", (row[0],))
+        db.execute("DELETE FROM email_accounts WHERE id=?", (store.owner,))

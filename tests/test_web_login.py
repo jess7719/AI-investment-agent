@@ -334,3 +334,32 @@ def test_native_forms_preserve_origin_and_reject_foreign_posts(sign_in):
     assert client.get("/onboarding").headers["referrer-policy"] == "same-origin"
     assert magic_submit(client, action="logout").status_code == 303
     assert COOKIE not in client.cookies
+
+
+def test_privacy_controls(email_login):
+    client, sent = email_login
+    assert issue(client, "privacy@example.com").status_code == 200
+    ticket = sent[-1].split("#")[1]
+    assert magic_submit(client, action="confirm", ticket=ticket).status_code == 303
+    old = client.cookies[COOKIE]
+    client.get("/onboarding")
+    headers = {"Origin": ORIGIN, "x-csrf-token": client.cookies["workspace_csrf"]}
+    def post(path, **kw):
+        return client.post("/api/"+path, headers=headers, json=kw)
+    assert post("onboarding", action="complete", answers={"goal":"Learning"}).is_success
+    assert post("company-preferences", key="equity-lens-saved", data=["NVDA"]).is_success
+    assert '"ai_opt_in":false' in client.get("/api/account/export").text
+    def context():
+        return client.get("/api/profile/NVDA").json()["effective"]["shared_answers"]
+    assert context() == {}
+    assert post("onboarding", action="complete", answers={"goal":"Learning"}, personalise=True).is_success
+    assert context() == {"goal": "Learning"}
+    assert post("onboarding", action="skip").is_success
+    assert context() == {}
+    assert post("account/delete", confirm="NO").status_code == 403
+    assert post("account/delete", confirm="DELETE").is_success
+    client.cookies.set(COOKIE, old)
+    assert client.get("/profile").status_code != 200
+    with client.app.state.store.connection() as db:
+        assert not db.execute("SELECT id FROM email_accounts").fetchall()
+        assert not db.execute("SELECT id FROM private_items").fetchall()

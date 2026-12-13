@@ -154,7 +154,7 @@ async function selectCompany(sid, push = false) {
 window.addEventListener('popstate', () => selectCompany(new URL(location.href).searchParams.get('security_id') || 'sec-0001045810-nvda'));
 function updateSave() {
   const button = main.querySelector('[data-save-company]');
-  if (button) { button.setAttribute('aria-pressed', String(saved.includes(selected))); button.textContent = saved.includes(selected) ? 'Saved on this device' : 'Save on this device'; }
+  if (button) { button.setAttribute('aria-pressed', String(saved.includes(selected))); button.textContent = saved.includes(selected) ? 'Saved' : 'Save company'; }
 }
 main.addEventListener('change', event => { if (event.target.id === 'company-range') renderChart(); });
 main.addEventListener('click', async event => {

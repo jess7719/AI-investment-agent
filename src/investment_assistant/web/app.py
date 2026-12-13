@@ -153,6 +153,11 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
         response.headers.setdefault("Content-Security-Policy", (
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
             "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"))
+        if ((is_login and response.status_code == 303 and response.headers.get("location") == "/login")
+                or (request.url.path == "/api/account/delete" and response.status_code == 200)):
+            response.headers["Clear-Site-Data"] = '"storage", "cache"'
+            response.delete_cookie("workspace_csrf", secure=True, httponly=True)
+            return response
         response.set_cookie("workspace_csrf", request.state.csrf, httponly=True, samesite="strict",
                             secure=request.url.scheme == "https")
         return response
@@ -199,6 +204,33 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
             raise HTTPException(422, "Send a JSON object.")
         return value
 
+    @app.post("/api/account/delete")
+    async def delete_account(request: Request):
+        from .accounts import erase_workspace
+        from .login import COOKIE
+        if not request.state.private or (await body(request)).get("confirm") != "DELETE":
+            raise HTTPException(403)
+        try:
+            erase_workspace(active.get().store)
+        except (ValueError, LookupError):
+            raise HTTPException(409, "Check your session and wait for active reports to finish.")
+        response = JSONResponse({"deleted": True})
+        response.delete_cookie(COOKIE, secure=True, httponly=True)
+        return response
+
+    @app.get("/api/account/export")
+    def export_account(request: Request):
+        import json
+        if not request.state.private:
+            raise HTTPException(403)
+        account = active.get().store
+        with account.connection() as db:
+            rows = db.execute("SELECT kind,value FROM private_items WHERE owner=?", (account.owner,)).fetchall()
+        records = [{"kind": k, "data": json.loads(v)} for k,v in rows]
+        profiles = [json.loads(p.read_text()) for p in (account.root / "profiles").rglob("*.json")]
+        return JSONResponse({"workspace": records, "profiles": profiles},
+                            headers={"Content-Disposition": "attachment; filename=equitysift.json"})
+
     @app.post("/api/company-preferences")
     async def save_preferences(request: Request):
         value = await body(request)
@@ -236,7 +268,8 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
         current = active.get().store.get("questionnaire", {})
         state = {"answers": answers, "step": step,
                  "completed": action in {"complete", "skip"} or current.get("completed", False),
-                 "personalise": action != "skip" and value.get("personalise", True) is True}
+                 "personalise": action != "skip" and value.get("personalise", not request.state.private) is True,
+                 "ai_opt_in": action == "complete" and value.get("personalise") is True}
         active.get().store.set("questionnaire", state)
         return {"saved": True, "completed": state["completed"]}
 
