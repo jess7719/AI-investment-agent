@@ -169,3 +169,20 @@ To roll back, restore the prior Nginx config with Basic Auth first, run
 `nginx -t`, and reload. Then restore the prior app release and environment
 and restart `fieldnote`. Verify HTTPS, the original Basic Auth prompt, and
 `/healthz`. There are no schema changes or account migrations to revert.
+
+### Private email accounts
+
+Apply the hosted sign-in setup above first. Keep the original password
+verifier for the operator. In the service environment set RESEND_API_KEY
+to a sending-only key for equitysift.online and EQUITYSIFT_MAGIC_ENABLED=true.
+Disable click and open tracking in Resend. Use HTTPS on equitysift.online.
+Restart fieldnote and test with two separate mailboxes, including sign-out,
+replay rejection and isolation of onboarding and saved companies. Check the
+message headers for SPF, DKIM and DMARC and verify inbox placement separately.
+
+This feature adds email_accounts, private_items, login_links and login_requests
+in the workspace database. The original workspace stays separate. Back up
+profiles/accounts alongside PostgreSQL. The email hash links returning users
+to a stable account. All verified mailboxes can register. Paid AI generation
+remains operator-only. To suspend email access set EQUITYSIFT_MAGIC_ENABLED=false
+and restart. Retain the new tables and account directories during rollback.

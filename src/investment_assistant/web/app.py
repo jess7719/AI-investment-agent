@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import secrets
+import hmac
 import os
+import secrets
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from datetime import date
 from pathlib import Path
 
 import bleach
@@ -18,21 +21,22 @@ from markdown_it import MarkdownIt
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from investment_assistant.adapters.investor_profiles import InvestorProfileError
+from investment_assistant.adapters.scenario_evidence import LocalScenarioEvidenceSource
+from investment_assistant.adapters.scenario_store import ScenarioArtifactStore
 from investment_assistant.config import PROJECT_ROOT, Settings, contextual_data_root
-from investment_assistant.services.context_artifacts import ContextArtifactStore
-from datetime import date
 from investment_assistant.domain.assets import asset_profile_for
+from investment_assistant.services.context_artifacts import ContextArtifactStore
 from investment_assistant.services.news_service import TICKER_PATTERN
+from investment_assistant.services.scenario_cli import scenario_cutoff
+from investment_assistant.services.scenario_reasoning import ScenarioReasoningService
 from investment_assistant.web.charts import ChartService
 from investment_assistant.web.login import Login
 from investment_assistant.web.profile import STEPS, UNKNOWN, validate_answers
 from investment_assistant.web.store import WorkspaceStore
 from investment_assistant.web.workflow import HORIZONS, PRESETS, SECTIONS, Workflow, preferences
-from investment_assistant.adapters.investor_profiles import InvestorProfileError
-from investment_assistant.adapters.scenario_evidence import LocalScenarioEvidenceSource
-from investment_assistant.adapters.scenario_store import ScenarioArtifactStore
-from investment_assistant.services.scenario_cli import scenario_cutoff
-from investment_assistant.services.scenario_reasoning import ScenarioReasoningService
+
+from .accounts import PrivateStore
 
 CATALOG = [("NVDA", "NVIDIA", "Company shares"), ("MSFT", "Microsoft", "Company shares"),
            ("AAPL", "Apple", "Company shares"), ("SPY", "S&P 500 ETF", "Fund"),
@@ -71,8 +75,9 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
                chart_service=None, search_provider=None, scenario_source=None) -> FastAPI:
     # Load .env before constructing either store so both use the same backend.
     Settings.from_environment()
-    login = Login.from_environment()
     store = WorkspaceStore(root)
+    login = Login.from_environment(store)
+    active = ContextVar("active_workflow")
     workflow = Workflow(store, research_factory, reasoner_factory)
     charts = chart_service or ChartService()
     contextual = ContextArtifactStore(contextual_data_root(root))
@@ -121,12 +126,18 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
             if request.url.path != "/healthz":
                 return JSONResponse({"detail": "Sign-in is temporarily unavailable."},
                                     status_code=503, headers={"Cache-Control": "no-store"})
+        owner = login.identity(request) if login else None
+        private = owner and owner != "workspace"
+        request.state.private = bool(private)
+        request.state.csrf = hmac.digest(csrf.encode(), owner.encode(), "sha256").hex() if private else csrf
+        active.set(Workflow(PrivateStore(store, owner), research_factory, reasoner_factory)
+                   if private else workflow)
         is_login = login is not None and request.url.path == "/login"
         if not is_login and request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = request.headers.get("origin")
             same_origin = not origin or origin == f"{request.url.scheme}://{request.headers.get('host')}"
-            if (not same_origin or request.headers.get("x-csrf-token") != csrf
-                    or request.cookies.get("workspace_csrf") != csrf):
+            if (not same_origin or request.headers.get("x-csrf-token") != request.state.csrf
+                    or request.cookies.get("workspace_csrf") != request.state.csrf):
                 return JSONResponse({"detail": "Reload the workspace and try again."}, status_code=403)
             if int(request.headers.get("content-length", "0")) > 65536:
                 return JSONResponse({"detail": "Request is too large."}, status_code=413)
@@ -138,7 +149,7 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
         response.headers.setdefault("Content-Security-Policy", (
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
             "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"))
-        response.set_cookie("workspace_csrf", csrf, httponly=True, samesite="strict",
+        response.set_cookie("workspace_csrf", request.state.csrf, httponly=True, samesite="strict",
                             secure=request.url.scheme == "https")
         return response
 
@@ -154,9 +165,11 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
     app.mount("/static", StaticFiles(directory=str(ASSETS / "static")), name="static")
 
     def page(request, name, **values):
-        shared = store.get("questionnaire", {})
+        shared = active.get().store.get("questionnaire", {})
         return templates.TemplateResponse(request=request, name=name, context={
-            "csrf": csrf, "shared": shared, "presets": PRESETS, "sections": SECTIONS,
+            "csrf": request.state.csrf, "hosted": bool(login), "private": request.state.private,
+            "company_preferences": {key: active.get().store.get(key) for key in
+                                    ("equity-lens-last", "equity-lens-saved")} if request.state.private else None, "shared": shared, "presets": PRESETS, "sections": SECTIONS,
             "horizons": HORIZONS, "catalog": CATALOG, **values})
 
     from investment_assistant.single_company.web import mount_company
@@ -164,8 +177,13 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
     Settings.from_environment()
     mount_company(app, root, page)
 
+    def scenarios():
+        if active.get() is workflow:
+            return scenario_store
+        return ScenarioArtifactStore(active.get().root)
+
     def gate():
-        if not store.get("questionnaire", {}).get("completed"):
+        if not active.get().store.get("questionnaire", {}).get("completed"):
             raise HTTPException(428, "Complete or skip the short introduction first.")
 
     async def body(request):
@@ -177,12 +195,25 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
             raise HTTPException(422, "Send a JSON object.")
         return value
 
+    @app.post("/api/company-preferences")
+    async def save_preferences(request: Request):
+        value = await body(request)
+        key, data = value.get("key"), value.get("data")
+        if not request.state.private or key not in ("equity-lens-last", "equity-lens-saved"):
+            raise HTTPException(403)
+        items = [data] if key == "equity-lens-last" else data
+        if not isinstance(items, list) or len(items) > 200 or not all(
+                isinstance(item, str) and len(item) <= 128 for item in items):
+            raise HTTPException(422)
+        active.get().store.set(key, data)
+        return {"saved": True}
+
     @app.get("/", response_class=HTMLResponse)
     def home(request: Request):
-        if not store.get("questionnaire", {}).get("completed"):
+        if not active.get().store.get("questionnaire", {}).get("completed"):
             return RedirectResponse("/onboarding", status_code=303)
         return page(request, "workspace.html", ticker=None, tab="overview",
-                    recent=store.get("recent", []))
+                    recent=active.get().store.get("recent", []))
 
     @app.get("/onboarding", response_class=HTMLResponse)
     def onboarding(request: Request):
@@ -198,16 +229,16 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
         step = value.get("step", 0)
         if not isinstance(step, int) or step not in range(6):
             raise ValueError("Invalid step.")
-        current = store.get("questionnaire", {})
+        current = active.get().store.get("questionnaire", {})
         state = {"answers": answers, "step": step,
                  "completed": action in {"complete", "skip"} or current.get("completed", False),
                  "personalise": action != "skip" and value.get("personalise", True) is True}
-        store.set("questionnaire", state)
+        active.get().store.set("questionnaire", state)
         return {"saved": True, "completed": state["completed"]}
 
     @app.get("/profile", response_class=HTMLResponse)
     def profile_page(request: Request):
-        if not store.get("questionnaire", {}).get("completed"):
+        if not active.get().store.get("questionnaire", {}).get("completed"):
             return RedirectResponse("/onboarding", status_code=303)
         return page(request, "profile.html")
 
@@ -215,42 +246,42 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
     def profile_get(ticker: str):
         gate()
         ticker = ticker_value(ticker)
-        return {"explicit": workflow.profiles.load(ticker).model_dump(mode="json"),
-                "effective": workflow.context(ticker)}
+        return {"explicit": active.get().profiles.load(ticker).model_dump(mode="json"),
+                "effective": active.get().context(ticker)}
 
     @app.post("/api/profile/{ticker}")
     async def profile_save(ticker: str, request: Request):
         gate()
         ticker = ticker_value(ticker)
         try:
-            profile, _ = workflow.profiles.update(ticker, await body(request))
+            profile, _ = active.get().profiles.update(ticker, await body(request))
         except Exception:
             raise HTTPException(422, "Check the profile fields and value formats.") from None
         return {"saved": True, "configured_fields": list(profile.configured_fields)}
 
     @app.get("/research/{ticker}", response_class=HTMLResponse)
     def research_page(ticker: str, request: Request, tab: str = "overview"):
-        if not store.get("questionnaire", {}).get("completed"):
+        if not active.get().store.get("questionnaire", {}).get("completed"):
             return RedirectResponse("/onboarding", status_code=303)
         ticker = ticker_value(ticker)
         if tab not in {"overview", "report", "evidence", "history"}:
             raise HTTPException(404)
-        recent = store.get("recent", [])
-        store.set("recent", [ticker] + [t for t in recent if t != ticker][:7])
-        identity = store.get(f"latest:{ticker}")
-        preparation = store.read("preparations", identity) if identity else None
-        jobs = [j for j in store.all("jobs") if j["ticker"] == ticker]
+        recent = active.get().store.get("recent", [])
+        active.get().store.set("recent", [ticker] + [t for t in recent if t != ticker][:7])
+        identity = active.get().store.get(f"latest:{ticker}")
+        preparation = active.get().store.read("preparations", identity) if identity else None
+        jobs = [j for j in active.get().store.all("jobs") if j["ticker"] == ticker]
         current_job = next((j for j in jobs if preparation and
                             j["fingerprint"] == preparation["fingerprint"]), None)
-        outlook = scenario_store.latest(ticker, scenario_cutoff()) if tab == "overview" else None
+        outlook = scenarios().latest(ticker, scenario_cutoff()) if tab == "overview" else None
         return page(request, "workspace.html", ticker=ticker, asset=asset_profile_for(ticker),
                     display_name=next((name for symbol, name, _ in CATALOG if symbol == ticker),
                                       asset_profile_for(ticker).name),
-                    tab=tab, recent=store.get("recent", []), preparation=preparation,
-                    stale=workflow.is_stale(preparation) if preparation else False,
-                    reports=[r for r in store.all("reports") if r["ticker"] == ticker],
+                    tab=tab, recent=active.get().store.get("recent", []), preparation=preparation,
+                    stale=active.get().is_stale(preparation) if preparation else False,
+                    reports=[r for r in active.get().store.all("reports") if r["ticker"] == ticker],
                     jobs=jobs, current_job=current_job,
-                    context=workflow.context(ticker),
+                    context=active.get().context(ticker),
                     outlook=outlook.beginner_view() if outlook else None,
                     market_environment=contextual.read_context(ticker, date.today(),
                                                                include_cases=True))
@@ -263,7 +294,7 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
     @app.get("/api/scenarios/{ticker}")
     def scenarios_get(ticker: str):
         gate()
-        result = scenario_store.latest(ticker_value(ticker), scenario_cutoff())
+        result = scenarios().latest(ticker_value(ticker), scenario_cutoff())
         return result.beginner_view() if result else None
 
     @app.post("/api/scenarios/{ticker}")
@@ -274,9 +305,11 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
             raise HTTPException(422, "Market scenarios do not accept personal settings.")
 
         def build():
-            evidence = scenario_source.load(ticker, scenario_cutoff())
+            source = scenario_source if active.get() is workflow else LocalScenarioEvidenceSource(
+                contextual.root, active.get().root / "reports")
+            evidence = source.load(ticker, scenario_cutoff())
             result = ScenarioReasoningService().generate(evidence)
-            scenario_store.save(result)
+            scenarios().save(result)
             return result.beginner_view()
 
         return await run_in_threadpool(build)
@@ -321,7 +354,7 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
         ticker = ticker_value(ticker)
         prefs = preferences(await body(request))
         try:
-            result = await run_in_threadpool(workflow.prepare, ticker, prefs)
+            result = await run_in_threadpool(active.get().prepare, ticker, prefs)
         except Exception:
             raise HTTPException(503, "Evidence could not be prepared. Check data availability and try again. No paid request was made.") from None
         return {"id": result["id"], "url": f"/research/{ticker}?tab=evidence"}
@@ -337,58 +370,60 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
     @app.post("/api/generate/{identity}")
     async def generate(identity: str, request: Request):
         gate()
+        if request.state.private:
+            raise HTTPException(403, "Paid generation is unavailable for this account.")
         value = await body(request)
-        preparation = store.read("preparations", identity)
+        preparation = active.get().store.read("preparations", identity)
         if not preparation:
             raise HTTPException(404, "Evidence preparation not found.")
         if value.get("confirm_paid") is not True:
             raise HTTPException(422, "Confirm the paid request and context preview first.")
-        if workflow.is_stale(preparation):
+        if active.get().is_stale(preparation):
             raise HTTPException(409, "Evidence is outdated. Prepare again after context changes.")
         configured = Settings.from_environment()
-        if not configured.openai_api_key and not workflow.reasoner_factory:
+        if not configured.openai_api_key and not active.get().reasoner_factory:
             raise HTTPException(422, "Configure OPENAI_API_KEY server-side before generating.")
         if configured.openai_model != preparation["model"]:
             raise HTTPException(409, "Model setting changed. Prepare evidence again to review the request.")
-        job, created = store.claim(preparation)
+        job, created = active.get().store.claim(preparation)
         if created:
-            executor.submit(workflow.run, job)
+            executor.submit(active.get().run, job)
         return {"job": job, "created": created}
 
     @app.get("/api/jobs/{identity}")
     def job_get(identity: str):
         gate()
-        job = store.read("jobs", identity)
+        job = active.get().store.read("jobs", identity)
         if not job:
             raise HTTPException(404)
         return job
 
     @app.get("/history", response_class=HTMLResponse)
     def history(request: Request):
-        store.import_reports()
-        return page(request, "history.html", reports=store.all("reports"))
+        active.get().store.import_reports()
+        return page(request, "history.html", reports=active.get().store.all("reports"))
 
     @app.get("/reports/{identity}", response_class=HTMLResponse)
     def report_page(identity: str, request: Request):
-        report = store.read("reports", identity)
+        report = active.get().store.read("reports", identity)
         if not report:
             raise HTTPException(404)
         return page(request, "report.html", report=report,
                     report_sections=render_sections(report["markdown"]),
-                    notes={n["section"]: n for n in store.all("notes") if n["report_id"] == identity})
+                    notes={n["section"]: n for n in active.get().store.all("notes") if n["report_id"] == identity})
 
     @app.post("/api/reports/{identity}/preferences")
     async def report_preferences(identity: str, request: Request):
-        report = store.read("reports", identity)
+        report = active.get().store.read("reports", identity)
         if not report:
             raise HTTPException(404)
         report["preferences"] = preferences(await body(request))
-        store.put("reports", report)
+        active.get().store.put("reports", report)
         return {"saved": True, "paid_request": False}
 
     @app.post("/api/reports/{identity}/notes")
     async def report_notes(identity: str, request: Request):
-        report = store.read("reports", identity)
+        report = active.get().store.read("reports", identity)
         if not report:
             raise HTTPException(404)
         value = await body(request)
@@ -396,7 +431,7 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
         allowed = {s["id"] for s in render_sections(report["markdown"])} | {"report"}
         if section not in allowed or not isinstance(value.get("text"), str) or len(value["text"]) > 8000:
             raise ValueError("Invalid note.")
-        note = store.save_note(identity, section, value["text"], value.get("included") is True)
+        note = active.get().store.save_note(identity, section, value["text"], value.get("included") is True)
         return {"saved": True, "note": note}
 
     return app

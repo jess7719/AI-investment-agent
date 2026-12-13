@@ -9,15 +9,16 @@
   <link rel="stylesheet" href="/static/workspace.css">
   <script type="module" src="/static/app.js"></script>
 </head>
-<body>
+<body{% if private %} data-preferences='{{ company_preferences|tojson }}'{% endif %}>
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="topbar">
   <a class="brand" href="/"><img class="brand-mark" src="/static/equitysift-logo.webp" width="64" height="34" alt="">
     EquitySift<span class="brand-sub">INVESTMENT RESEARCH</span></a>
   <nav aria-label="Main navigation"><a href="/">Workspace</a><a href="/company">Company analysis</a><a href="/history">Saved reports</a><a class="profile-link" href="/profile"><span aria-hidden="true">◎</span> Profile</a></nav>
-  <span class="local"><span aria-hidden="true">●</span> LOCAL WORKSPACE</span>
+  {% if hosted %}<form action="/login" method="post"><button name="action" value="logout">Sign out</button></form>
+  {% else %}<span class="local"><span aria-hidden="true">●</span> LOCAL WORKSPACE</span>{% endif %}
 </header>
 <div id="notice" role="status" aria-live="polite" class="notice" hidden></div>
 {% block body %}{% endblock %}
-<footer>Built for thoughtful research. Data and analysis have limitations. Your notes and profile are stored on this computer.</footer>
+<footer>Built for thoughtful research. Data and analysis have limitations. Your notes and profile are stored in your workspace.</footer>
 </body></html>

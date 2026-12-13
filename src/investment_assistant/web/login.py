@@ -2,6 +2,7 @@
 
 import base64
 import os
+import re
 import secrets
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -10,6 +11,9 @@ import httpx
 from fastapi import Request
 from fastapi.responses import RedirectResponse, Response
 from itsdangerous import BadData, URLSafeTimedSerializer
+from starlette.concurrency import run_in_threadpool
+
+from .magic import EMAIL, Magic
 
 COOKIE = "__Host-equitysift_session"
 SESSION_AGE = 8 * 60 * 60
@@ -36,10 +40,14 @@ class Login:
         self.secret_key = secret_key
         self.sessions = URLSafeTimedSerializer(signing_key, salt="equitysift-login")
         self.attempts = {}
+        self.magic = None
 
     @classmethod
-    def from_environment(cls):
+    def from_environment(cls, store=None):
+        enabled = os.getenv("EQUITYSIFT_MAGIC_ENABLED", "").lower() == "true"
         if os.getenv("EQUITYSIFT_LOGIN_ENABLED", "").lower() != "true":
+            if enabled:
+                raise RuntimeError("Enable hosted login before email authentication.")
             return None
         hostname, site_key, secret_key, signing_key = (
             os.getenv("EQUITYSIFT_" + name, "").strip()
@@ -51,13 +59,22 @@ class Login:
         # Google's published v2 test keys always pass verification.
         if site_key.startswith("6LeIxAcT") or secret_key.startswith("6LeIxAcT"):
             raise RuntimeError("reCAPTCHA test keys cannot be used by the hosted login.")
-        return cls(hostname.lower(), site_key, secret_key, signing_key)
+        login = cls(hostname.lower(), site_key, secret_key, signing_key)
+        if enabled:
+            login.magic = Magic(store, login.hostname)
+        return login
+
+    def identity(self, request):
+        try:
+            value = self.sessions.loads(request.cookies.get(COOKIE, ""), max_age=SESSION_AGE)
+            if value == "workspace" or (self.magic and isinstance(value, str)
+                                        and re.fullmatch("[0-9a-f]{32}", value)):
+                return value
+        except BadData:
+            return None
 
     def session_valid(self, request):
-        try:
-            return self.sessions.loads(request.cookies.get(COOKIE, ""), max_age=SESSION_AGE) == "workspace"
-        except BadData:
-            return False
+        return bool(self.identity(request))
 
     def permit(self, ip):
         # One Uvicorn worker. Count every submission before contacting either verifier.
@@ -106,7 +123,9 @@ class Login:
         nonce = secrets.token_urlsafe(24)
         response = templates.TemplateResponse(request=request, name="login.html", context={
             "site_key": self.site_key, "destination": destination, "message": message,
-            "nonce": nonce,
+            "nonce": nonce, "magic": bool(self.magic),
+            "confirm": bool(self.magic and request.method == "GET" and "confirm" in request.query_params),
+            "email_mode": bool(self.magic and "password" not in request.query_params),
         }, status_code=status)
         response.headers["Content-Security-Policy"] = (
             f"default-src 'none'; script-src 'nonce-{nonce}' 'strict-dynamic' "
@@ -129,7 +148,7 @@ class Login:
             return Response(status_code=403)
         destination = return_path(request.query_params.get("next", "/"))
         if request.method in ("GET", "HEAD"):
-            if self.session_valid(request):
+            if self.session_valid(request) and "confirm" not in request.query_params:
                 return RedirectResponse(destination, status_code=303)
             return self.page(request, templates, destination)
         if request.method != "POST":
@@ -150,6 +169,16 @@ class Login:
         except (UnicodeError, ValueError):
             return Response(status_code=400)
         destination = return_path(form.get("next", ["/"])[0])
+        action = form.get("action", [""])[0]
+        if action == "logout":
+            response = RedirectResponse("/login", status_code=303)
+            response.delete_cookie(COOKIE, secure=True, httponly=True)
+            return response
+        if self.magic and action == "confirm":
+            owner = await run_in_threadpool(self.magic.consume, form.get("ticket", [""])[0])
+            if owner:
+                return self.signed_in("/", owner)
+            return self.page(request, templates, "/", "This link is invalid or expired. Request another.", 400)
         token = form.get("g-recaptcha-response", [""])[0]
         if not token or len(token) > 8192:
             return self.page(request, templates, destination, "Complete the verification and try again.", 400)
@@ -158,6 +187,16 @@ class Login:
                 return self.page(request, templates, destination, "Verification failed or expired. Please try again.", 400)
         except (httpx.HTTPError, ValueError, TypeError):
             return self.page(request, templates, destination, RETRY, 503)
+        if self.magic and action == "email":
+            email = form.get("email", [""])[0].strip().lower()
+            if len(email) > 254 or not EMAIL.fullmatch(email):
+                return self.page(request, templates, "/", "Enter a valid email address.", 400)
+            ticket = await run_in_threadpool(self.magic.issue, email, request.client.host if request.client else "")
+            if not ticket:
+                return self.page(request, templates, "/", "Please wait before requesting another link.", 429)
+            if not await self.magic.send(email, ticket):
+                return self.page(request, templates, "/", "Email is temporarily unavailable. Try again later.", 503)
+            return self.page(request, templates, "/", "Check your email. Your link expires in 10 minutes.")
         username = form.get("username", [""])[0]
         password = form.get("password", [""])[0]
         try:
@@ -170,8 +209,11 @@ class Login:
             return self.page(request, templates, destination, "Sign-in is temporarily unavailable. Please try again.", 503)
         if not valid:
             return self.page(request, templates, destination, "Incorrect username or password.", 401)
+        return self.signed_in(destination, "workspace")
+
+    def signed_in(self, destination, identity):
         response = RedirectResponse(destination, status_code=303)
-        response.set_cookie(COOKIE, self.sessions.dumps("workspace"), max_age=SESSION_AGE,
+        response.set_cookie(COOKIE, self.sessions.dumps(identity), max_age=SESSION_AGE,
                             secure=True, httponly=True, samesite="lax", path="/")
         return response
 

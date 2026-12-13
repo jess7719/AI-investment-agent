@@ -12,7 +12,18 @@ const mobile = window.matchMedia('(max-width: 820px)');
 let selected = main.dataset.securityId, selectionToken = 0, reportAbort;
 let directoryToken = 0, directoryAbort, cursor = null, directoryLoading = false;
 let pollTimer, activeJob = null, pollDelay = 2000;
-const preferences = {
+const account = JSON.parse(document.body.dataset.preferences || 'null');
+const preferences = account ? {
+  get(key, fallback) { return account[key] ?? fallback; },
+  set(key, data) {
+    account[key] = data;
+    fetch('/api/company-preferences', {method: 'POST', headers: {
+      'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name="csrf-token"]').content
+    }, body: JSON.stringify({key, data})}).then(r => {
+      if (!r.ok) throw new Error();
+    }).catch(() => { directoryStatus.textContent = 'Could not save your selection. Reload and try again.'; });
+  }
+} : {
   get(key, fallback) { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } },
   set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage can be disabled */ } }
 };

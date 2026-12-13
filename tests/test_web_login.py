@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -20,6 +22,7 @@ def sign_in(tmp_path, monkeypatch):
         monkeypatch.setenv("EQUITYSIFT_" + name, value)
     monkeypatch.setenv("FIELDNOTE_ALLOWED_HOSTS", "equitysift.online")
     redeemed = set()
+    sent = []
     async_client = httpx.AsyncClient
 
     def upstream(request):
@@ -37,6 +40,16 @@ def sign_in(tmp_path, monkeypatch):
             redeemed.add(token)
             host = "wrong.example" if token == b"wrong-host" else "equitysift.online"
             return httpx.Response(200, json={"success": True, "hostname": host})
+        from investment_assistant.web.magic import API
+        if str(request.url) == API:
+            assert request.headers["Authorization"] == "Bearer test-only"
+            message = json.loads(request.content)
+            assert message["from"] == "EquitySift <login@equitysift.online>"
+            if message["to"] == ["fail@example.com"]:
+                return httpx.Response(403)
+            sent.append(message["text"].splitlines()[1])
+            return httpx.Response(200, json={"id": "test"})
+
         assert str(request.url) == "http://127.0.0.1:8001/"
         return httpx.Response(200 if request.headers["Authorization"] ==
                               "Basic ZmllbGRub3RlOnBhc3N3b3Jk" else 401)
@@ -46,6 +59,7 @@ def sign_in(tmp_path, monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", with_transport)
     with TestClient(create_app(tmp_path), base_url=ORIGIN, follow_redirects=False) as client:
+        client.sent = sent
         yield client, redeemed
 
 
@@ -124,3 +138,92 @@ def test_hosted_login_rejects_google_test_keys(monkeypatch):
     monkeypatch.setenv("EQUITYSIFT_SESSION_SECRET", "local-signing-secret-for-tests-only")
     with pytest.raises(RuntimeError, match="test keys"):
         Login.from_environment()
+
+
+@pytest.fixture
+def email_login(monkeypatch, request):
+    monkeypatch.setenv("EQUITYSIFT_MAGIC_ENABLED", "true")
+    monkeypatch.setenv("RESEND_API_KEY", "test-only")
+    client, _ = request.getfixturevalue("sign_in")
+    yield client, client.sent
+
+
+def magic_submit(client, **data):
+    return client.post("/login", headers={"Origin": ORIGIN}, data=data)
+
+
+def issue(client, email):
+    return magic_submit(client, action="email", email=email, **{"g-recaptcha-response": email})
+
+
+def test_private_accounts(email_login):
+    client, sent = email_login
+    client.app.state.store.set("questionnaire", {"completed": True})
+    assert "Send magic link" in client.get("/login").text
+    assert magic_submit(client, action="email", email="a@example.com").status_code == 400
+    assert issue(client, "a@example.com").status_code == 200
+    assert issue(client, "A@example.com").status_code == 429
+    link, ticket = sent[0].split("#")
+    assert link == ORIGIN + "/login?confirm=1"
+    assert "Confirm sign-in" in client.get(link).text
+    assert COOKIE not in client.cookies
+    assert client.post("/login", data={"action": "confirm", "ticket": ticket}).status_code == 403
+    assert magic_submit(client, action="confirm", ticket=ticket).status_code == 303
+    assert magic_submit(client, action="confirm", ticket=ticket).status_code == 400
+    assert client.get("/").headers["location"] == "/onboarding"
+    headers = {"Origin": ORIGIN, "x-csrf-token": client.cookies["workspace_csrf"]}
+    assert client.post("/api/onboarding", json={"action": "skip"}, headers=headers).status_code == 200
+    assert client.post("/api/generate/test", json={}, headers=headers).status_code == 403
+    assert client.get("/").status_code == 200
+    magic_submit(client, action="logout")
+    assert COOKIE not in client.cookies
+    issue(client, "b@example.com")
+    magic_submit(client, action="confirm", ticket=sent[-1].split("#")[1])
+    assert client.get("/").headers["location"] == "/onboarding"
+    assert client.post("/api/onboarding", json={"action": "skip"}, headers=headers).status_code == 403
+
+
+def test_link_limits_and_expiry(email_login, monkeypatch):
+    from investment_assistant.web.magic import Magic
+    client, sent = email_login
+    assert issue(client, "fail@example.com").status_code == 503
+    links = Magic(client.app.state.store, "equitysift.online")
+    clock = [10000]
+    monkeypatch.setattr("investment_assistant.web.magic.time", type("Clock", (), {"time": lambda: clock[0]}))
+    first = links.issue("a@example.com", "ip")
+    clock[0] += 60
+    second = links.issue("a@example.com", "ip")
+    assert not links.consume(first)
+    clock[0] += 600
+    assert not links.consume(second)
+    for _ in range(3):
+        assert links.issue("a@example.com", "ip")
+        clock[0] += 60
+    assert not links.issue("a@example.com", "ip")
+    for i in range(14):
+        assert links.issue(f"{i}@example.com", "ip")
+    assert not links.issue("last@example.com", "ip")
+
+
+def test_tenant_data_and_repeat_login(email_login):
+    from investment_assistant.web.accounts import PrivateStore
+    from investment_assistant.web.magic import Magic
+
+    client, _ = email_login
+    legacy = client.app.state.store
+    links = Magic(legacy, "equitysift.online")
+    first = links.consume(links.issue("one@example.com", "ip"))
+    other = links.consume(links.issue("two@example.com", "ip"))
+    a, b = PrivateStore(legacy, first), PrivateStore(legacy, other)
+    assert a.root != b.root and a.root != legacy.root
+    for store, value in [(legacy, "old"), (a, "one"), (b, "two")]:
+        store.put("reports", {"id": "same", "title": value})
+        store.save_note("same", "risk", value, True)
+        store.set("equity-lens-saved", [value])
+    with legacy.connection() as db:
+        db.execute("DELETE FROM login_requests")
+    again = PrivateStore(legacy, links.consume(links.issue("one@example.com", "ip")))
+    assert again.read("reports", "same")["title"] == "one"
+    assert [n["text"] for n in again.all("notes")] == ["one"]
+    assert again.get("equity-lens-saved") == ["one"]
+    assert legacy.read("reports", "same")["title"] == "old"

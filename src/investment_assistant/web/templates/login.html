@@ -10,18 +10,47 @@
   <main>
     <h1>Sign in to EquitySift</h1>
     {% if message %}<p role="alert">{{ message }}</p>{% endif %}
+    {% if confirm %}
+    <p>Confirm sign-in to open the workspace linked to this email.</p>
+    <form method="post" action="/login">
+      <input type="hidden" name="action" value="confirm">
+      <input type="hidden" name="ticket" id="ticket">
+      <button id="confirm" disabled>Confirm sign-in</button>
+    </form>
+    <a href="/login">Request a new link</a>
+    <noscript>Enable JavaScript to confirm your sign-in.</noscript>
+    <script nonce="{{ nonce }}">
+      const ticket = location.hash.slice(1);
+      history.replaceState(null, "", "/login?confirm=1");
+      if (/^[A-Za-z0-9_-]{43}$/.test(ticket)) {
+        document.getElementById("ticket").value = ticket;
+        document.getElementById("confirm").disabled = false;
+      } else {
+        document.getElementById("confirm").textContent = "Link incomplete. Request a new link.";
+      }
+    </script>
+    {% else %}
     <form method="post" action="/login">
       <input type="hidden" name="next" value="{{ destination }}">
+      {% if email_mode %}
+      <input type="hidden" name="action" value="email">
+      <label for="email">Email address</label>
+      <input id="email" name="email" type="email" autocomplete="email" maxlength="254" required>
+      <small>New here? Confirm your email to create a private workspace.</small>
+      {% else %}
       <label for="username">Username</label>
       <input id="username" name="username" autocomplete="username" required>
       <label for="password">Password</label>
       <input id="password" name="password" type="password" autocomplete="current-password" required>
+      {% endif %}
       <div class="g-recaptcha" data-sitekey="{{ site_key }}" data-error-callback="verificationUnavailable"></div>
       <p id="verification-outage" role="alert" hidden>Verification is temporarily unavailable. Please reload and try again.</p>
       <noscript>Enable JavaScript and reload to complete verification.</noscript>
-      <button type="submit">Sign in</button>
+      <button type="submit">{{ "Send magic link" if email_mode else "Sign in" }}</button>
     </form>
-  </main>
+    {% if magic %}
+    <p><a href="{{ '/login?password=1' if email_mode else '/login' }}">{{ 'Use existing password' if email_mode else 'Use email instead' }}</a></p>
+    {% endif %}
   <script nonce="{{ nonce }}">
     function verificationUnavailable() {
       document.getElementById("verification-outage").hidden = false;
@@ -31,5 +60,7 @@
     script.addEventListener("error", verificationUnavailable);
     document.head.append(script);
   </script>
+  {% endif %}
+  </main>
 </body>
 </html>
