@@ -183,6 +183,10 @@ message headers for SPF, DKIM and DMARC and verify inbox placement separately.
 This feature adds email_accounts, private_items, login_links and login_requests
 in the workspace database. The original workspace stays separate. Back up
 profiles/accounts alongside PostgreSQL. The email hash links returning users
-to a stable account. All verified mailboxes can register. Paid AI generation
-remains operator-only. To suspend email access set EQUITYSIFT_MAGIC_ENABLED=false
+to a stable account. All verified mailboxes can register. AI reports use the server's OpenAI account after user confirmation.
+No customer payments are collected. Email accounts default to 3 new jobs per
+user and 30 combined per UTC day. Configure EQUITYSIFT_DAILY_REPORTS_PER_USER
+and EQUITYSIFT_DAILY_REPORTS_TOTAL as nonnegative integers. Zero pauses
+generation for email accounts. Limits count requests including failures,
+not currency. Operator jobs use the original separate workflow. To suspend email access set EQUITYSIFT_MAGIC_ENABLED=false
 and restart. Retain the new tables and account directories during rollback.

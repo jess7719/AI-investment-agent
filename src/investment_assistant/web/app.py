@@ -36,7 +36,7 @@ from investment_assistant.web.profile import STEPS, UNKNOWN, validate_answers
 from investment_assistant.web.store import WorkspaceStore
 from investment_assistant.web.workflow import HORIZONS, PRESETS, SECTIONS, Workflow, preferences
 
-from .accounts import PrivateStore
+from .accounts import DailyLimitReached, PrivateStore, recover_private_jobs
 
 CATALOG = [("NVDA", "NVIDIA", "Company shares"), ("MSFT", "Microsoft", "Company shares"),
            ("AAPL", "Apple", "Company shares"), ("SPY", "S&P 500 ETF", "Fund"),
@@ -86,6 +86,8 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
     csrf = secrets.token_urlsafe(32)
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="research")
     store.recover_jobs()
+    if login and login.magic:
+        recover_private_jobs(store)
     store.import_reports()
 
     @asynccontextmanager
@@ -370,8 +372,6 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
     @app.post("/api/generate/{identity}")
     async def generate(identity: str, request: Request):
         gate()
-        if request.state.private:
-            raise HTTPException(403, "Paid generation is unavailable for this account.")
         value = await body(request)
         preparation = active.get().store.read("preparations", identity)
         if not preparation:
@@ -385,7 +385,10 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
             raise HTTPException(422, "Configure OPENAI_API_KEY server-side before generating.")
         if configured.openai_model != preparation["model"]:
             raise HTTPException(409, "Model setting changed. Prepare evidence again to review the request.")
-        job, created = active.get().store.claim(preparation)
+        try:
+            job, created = await run_in_threadpool(active.get().store.claim, preparation)
+        except DailyLimitReached:
+            raise HTTPException(429, "Daily AI report limit reached. Try again after midnight UTC.") from None
         if created:
             executor.submit(active.get().run, job)
         return {"job": job, "created": created}

@@ -1,8 +1,13 @@
 """Account-scoped state. Legacy tables remain exclusive to password sessions."""
 import json
+import os
 from uuid import uuid4
 
 from .store import WorkspaceStore, digest, now
+
+
+class DailyLimitReached(Exception):
+    """No new paid job may start until the next UTC day."""
 
 
 class PrivateStore(WorkspaceStore):
@@ -47,10 +52,37 @@ class PrivateStore(WorkspaceStore):
         return note
 
     def claim(self, preparation):
-        raise PermissionError("Paid generation is disabled for email accounts.")
+        # One durable job per account and evidence fingerprint, even on concurrent clicks.
+        identity = digest([self.owner, preparation["fingerprint"]])
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT value FROM private_items WHERE owner=? AND kind='jobs' AND id=?",
+                             (self.owner, identity)).fetchone()
+            if row:
+                return json.loads(row[0]), False
+            # Count reservations under the same lock, including interrupted attempts.
+            created = now()
+            total, personal = db.execute(
+                "SELECT COUNT(*), COUNT(CASE WHEN owner=? THEN 1 END) FROM private_items "
+                "WHERE kind='jobs' AND created>=?", (self.owner, created[:10])
+            ).fetchone()
+            if (personal >= int(os.getenv("EQUITYSIFT_DAILY_REPORTS_PER_USER", "3"))
+                    or total >= int(os.getenv("EQUITYSIFT_DAILY_REPORTS_TOTAL", "30"))):
+                raise DailyLimitReached
+            job = {"id": identity, "preparation_id": preparation["id"],
+                   "fingerprint": preparation["fingerprint"], "ticker": preparation["ticker"],
+                   "status": "queued", "created_at": created, "message": "Waiting to generate."}
+            self._write(db, "jobs", identity, job)
+            return job, True
 
     def update_job(self, job, **changes):
-        raise PermissionError("Paid generation is disabled for email accounts.")
+        updated = {**job, **changes, "updated_at": now()}
+        with self.connection() as db:
+            result = db.execute("UPDATE private_items SET value=? WHERE owner=? AND kind='jobs' AND id=?",
+                                (json.dumps(updated), self.owner, job["id"]))
+            if result.rowcount != 1:
+                raise LookupError("Job unavailable in this account.")
+        return updated
 
     def import_reports(self):
         # Never import the operator's CLI reports.
@@ -61,3 +93,11 @@ def account_for(db, address):
     db.execute("INSERT INTO email_accounts(address,id) VALUES (?,?) ON CONFLICT(address) DO NOTHING",
                (address, uuid4().hex))
     return db.execute("SELECT id FROM email_accounts WHERE address=?", (address,)).fetchone()[0]
+
+
+def recover_private_jobs(store):
+    """Single worker startup. Never automatically repeat a potentially billed request."""
+    with store.connection() as db:
+        owners = db.execute("SELECT DISTINCT owner FROM private_items WHERE kind='jobs'").fetchall()
+    for owner in owners:
+        PrivateStore(store, owner[0]).recover_jobs()

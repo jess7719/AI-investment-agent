@@ -58,7 +58,10 @@ def sign_in(tmp_path, monkeypatch):
         return async_client(transport=httpx.MockTransport(upstream), **options)
 
     monkeypatch.setattr(httpx, "AsyncClient", with_transport)
-    with TestClient(create_app(tmp_path), base_url=ORIGIN, follow_redirects=False) as client:
+    from test_web_workspace import FakeReasoner, research_factory
+    app = create_app(tmp_path, research_factory=research_factory(tmp_path),
+                     reasoner_factory=lambda *args: FakeReasoner())
+    with TestClient(app, base_url=ORIGIN, follow_redirects=False) as client:
         client.sent = sent
         yield client, redeemed
 
@@ -173,7 +176,7 @@ def test_private_accounts(email_login):
     assert client.get("/").headers["location"] == "/onboarding"
     headers = {"Origin": ORIGIN, "x-csrf-token": client.cookies["workspace_csrf"]}
     assert client.post("/api/onboarding", json={"action": "skip"}, headers=headers).status_code == 200
-    assert client.post("/api/generate/test", json={}, headers=headers).status_code == 403
+    assert client.post("/api/generate/test", json={}, headers=headers).status_code == 404
     assert client.get("/").status_code == 200
     magic_submit(client, action="logout")
     assert COOKIE not in client.cookies
@@ -185,7 +188,7 @@ def test_private_accounts(email_login):
 
 def test_link_limits_and_expiry(email_login, monkeypatch):
     from investment_assistant.web.magic import Magic
-    client, sent = email_login
+    client, _sent = email_login
     assert issue(client, "fail@example.com").status_code == 503
     links = Magic(client.app.state.store, "equitysift.online")
     clock = [10000]
@@ -227,3 +230,79 @@ def test_tenant_data_and_repeat_login(email_login):
     assert [n["text"] for n in again.all("notes")] == ["one"]
     assert again.get("equity-lens-saved") == ["one"]
     assert legacy.read("reports", "same")["title"] == "old"
+
+
+def test_email_generation_is_private_and_idempotent(email_login):
+    import time
+
+    client, sent = email_login
+    previous = []
+    for address in ("one@example.com", "two@example.com"):
+        assert issue(client, address).status_code == 200
+        ticket = sent[-1].split("#")[1]
+        assert magic_submit(client, action="confirm", ticket=ticket).status_code == 303
+        client.get("/onboarding")
+        headers = {"Origin": ORIGIN, "x-csrf-token": client.cookies["workspace_csrf"]}
+
+        def post(url, headers=headers, **data):
+            return client.post(url, headers=headers, json=data)
+
+        assert post("/api/onboarding", action="skip").status_code == 200
+        for generate, job_url, report_url in previous:
+            assert post(generate, confirm_paid=True).status_code == 404
+            assert client.get(job_url).status_code == 404
+            assert client.get(report_url).status_code == 404
+        prepared = post("/api/prepare/SPCX", preset="beginner").json()
+        assert 'id="generate-form"' in client.get(prepared["url"]).text
+        generate = "/api/generate/" + prepared["id"]
+        assert post(generate).status_code == 422
+        submitted = post(generate, confirm_paid=True).json()
+        assert submitted["created"]
+        job_url = "/api/jobs/" + submitted["job"]["id"]
+        assert post(generate, confirm_paid=True).json()["created"] is False
+        for _ in range(150):
+            job = client.get(job_url).json()
+            if job["status"] not in ("queued", "running"):
+                break
+            time.sleep(.02)
+        assert job["status"] == "completed", job
+        report_url = "/reports/" + job["report_id"]
+        assert client.get(report_url).status_code == 200
+        previous.append((generate, job_url, report_url))
+        magic_submit(client, action="logout")
+    assert not client.app.state.store.all("jobs")
+    assert not client.app.state.store.all("reports")
+
+
+def test_private_generation_limits_and_recovery(email_login, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from investment_assistant.web.accounts import (
+        DailyLimitReached,
+        PrivateStore,
+        recover_private_jobs,
+    )
+    from investment_assistant.web.magic import Magic
+
+    store = email_login[0].app.state.store
+    monkeypatch.setenv("EQUITYSIFT_DAILY_REPORTS_PER_USER", "1")
+    monkeypatch.setenv("EQUITYSIFT_DAILY_REPORTS_TOTAL", "2")
+    links = Magic(store, "equitysift.online")
+    a, b, c = [PrivateStore(store, links.consume(links.issue(f"{i}@example.com", "ip")))
+               for i in range(3)]
+    prep = {"id": "p", "fingerprint": "same", "ticker": "NVDA"}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: a.claim(prep), range(8)))
+    assert sum(created for _, created in results) == 1
+    assert b.claim(prep)[1]
+    with pytest.raises(DailyLimitReached):
+        c.claim(prep)
+    monkeypatch.setenv("EQUITYSIFT_DAILY_REPORTS_TOTAL", "3")
+    with pytest.raises(DailyLimitReached):
+        a.claim({**prep, "fingerprint": "other"})
+    recover_private_jobs(store)
+    job, created = a.claim(prep)
+    assert not created and job["status"] == "interrupted"
+    with store.connection() as db:
+        db.execute("UPDATE private_items SET created='2000-01-01' WHERE kind='jobs'")
+    assert a.claim({**prep, "fingerprint": "other"})[1]
