@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · EquitySift</title>
+  <link rel="stylesheet" href="/static/login.css">
+</head>
+<body>
+  <main>
+    <h1>Sign in to EquitySift</h1>
+    {% if message %}<p role="alert">{{ message }}</p>{% endif %}
+    {% if confirm %}
+    <p>Confirm sign-in to open the workspace linked to this email.</p>
+    <form method="post" action="/login">
+      <input type="hidden" name="action" value="confirm">
+      <input type="hidden" name="ticket" id="ticket">
+      <button id="confirm" disabled>Confirm sign-in</button>
+    </form>
+    <a href="/login">Request a new link</a>
+    <noscript>Enable JavaScript to confirm your sign-in.</noscript>
+    <script nonce="{{ nonce }}">
+      const ticket = location.hash.slice(1);
+      history.replaceState(null, "", "/login?confirm=1");
+      if (/^[A-Za-z0-9_-]{43}$/.test(ticket)) {
+        document.getElementById("ticket").value = ticket;
+        document.getElementById("confirm").disabled = false;
+      } else {
+        document.getElementById("confirm").textContent = "Link incomplete. Request a new link.";
+      }
+    </script>
+    {% else %}
+    <form method="post" action="/login">
+      <input type="hidden" name="next" value="{{ destination }}">
+      <input type="hidden" name="action" value="email">
+      <label for="email">Email address</label>
+      <input id="email" name="email" type="email" autocomplete="email" maxlength="254" required>
+      <small>New here? Confirm your email to create a private workspace.</small>
+      <p>Google reCAPTCHA checks for automated sign-ins. It may use cookies and receive your IP address and browser information.</p>
+      <button type="button" id="load-security">Load Google verification</button>
+      <div class="g-recaptcha" data-sitekey="{{ site_key }}" data-error-callback="verificationUnavailable"></div>
+      <p id="verification-outage" role="alert" hidden>Verification is temporarily unavailable. Please reload and try again.</p>
+      <noscript>Enable JavaScript and reload to complete verification.</noscript>
+      <button type="submit">Send magic link</button>
+    </form>
+  <script nonce="{{ nonce }}">
+    function verificationUnavailable() {
+      document.getElementById("verification-outage").hidden = false;
+    }
+    document.getElementById("load-security").addEventListener("click", event => {
+      event.currentTarget.hidden = true;
+      const script = document.createElement("script");
+    script.src = "https://www.google.com/recaptcha/api.js";
+    script.addEventListener("error", verificationUnavailable);
+      document.head.append(script);
+    }, {once: true});
+  </script>
+  {% endif %}
+  </main>
+</body>
+</html>

@@ -11,16 +11,22 @@ async function api(url, body) {
 }
 function prefs(form) { const data = new FormData(form); return {preset: data.get('preset'), horizon: data.get('horizon'), depth: data.get('depth'), sections: data.getAll('sections')}; }
 async function busy(button, work) { if (button.disabled) return; button.disabled = true; try { await work(); } catch (error) { notice(error.message); } finally { button.disabled = false; } }
+$('#erase-account')?.addEventListener('click', e => busy(e.currentTarget, async () => {
+  if (prompt('Permanently erase this workspace? Type DELETE to confirm.') !== 'DELETE') return;
+  await api('/api/account/delete', {confirm: 'DELETE'});
+  location.replace('/login');
+}));
 const page = $('[data-page]');
 if (page?.dataset.page === 'onboarding') {
   const {steps, unknown, state} = JSON.parse($('#onboarding-state').textContent);
   let step = state.step ?? 0, answers = state.answers ?? {}, saveChain = Promise.resolve();
   const save = (action = 'save') => {
-    const snapshot = {answers: {...answers}, step, action, personalise: action !== 'skip'};
+    const snapshot = {answers: {...answers}, step, action, personalise: action !== 'skip' && ($('#ai-choice')?.checked ?? true)};
     // Preserve request ordering even when the user selects cards quickly.
-    saveChain = saveChain.catch(() => {}).then(async () => { $('#save-status').textContent = 'Saving…'; await api('/api/onboarding', snapshot); $('#save-status').textContent = 'Progress saved on this computer'; });
+    saveChain = saveChain.catch(() => {}).then(async () => { $('#save-status').textContent = 'Saving…'; await api('/api/onboarding', snapshot); $('#save-status').textContent = 'Progress saved in your workspace'; });
     return saveChain;
   };
+  $("#ai-choice")?.addEventListener("change", () => save().catch(e => notice(e.message)));
   function render(focus = false) {
     $$('#step-list li').forEach((li, index) => { li.classList.toggle('active', index === Math.min(step, 4)); if (index === Math.min(step,4)) li.setAttribute('aria-current','step'); else li.removeAttribute('aria-current'); });
     $('#step-count').textContent = step === 5 ? 'Your editable summary' : `Step ${step + 1} of 5`;
@@ -80,16 +86,16 @@ if (page?.dataset.page === 'workspace') {
     location.reload();
   }));
   $('#prepare-form')?.addEventListener('submit', e => { e.preventDefault(); const form = e.currentTarget; busy($('button[type=submit]', form), async () => { $('#prepare-status').textContent = 'Collecting and caching source evidence. This can take a little while…'; const result = await api(`/api/prepare/${encodeURIComponent(page.dataset.ticker)}`, prefs(form)); location.href = result.url; }); });
-  $('#generate-form')?.addEventListener('submit', e => { e.preventDefault(); const form = e.currentTarget; busy($('button[type=submit]', form), async () => { const result = await api(`/api/generate/${form.dataset.preparation}`, {confirm_paid: $('[name=confirm_paid]', form).checked}); sessionStorage.setItem(`job:${page.dataset.ticker}`, result.job.id); followJob(result.job.id); }); });
+  $('#generate-form')?.addEventListener('submit', e => { e.preventDefault(); const form = e.currentTarget; busy($('button[type=submit]', form), async () => { const result = await api(`/api/generate/${form.dataset.preparation}`, {confirm_paid: $('[name=confirm_paid]', form).checked}); sessionStorage.setItem(`job:${document.querySelector('meta[name="csrf-token"]').content}:${page.dataset.ticker}`, result.job.id); followJob(result.job.id); }); });
   async function followJob(identity) {
     const status = $('#job-status'); if (!status) return;
     status.hidden = false;
     try { const job = await api(`/api/jobs/${identity}`); status.textContent = `${job.status}: ${job.message}`;
-      if (job.status === 'completed') { const a = node('a', ' Open saved report →'); a.href = `/reports/${job.report_id}`; status.append(a); sessionStorage.removeItem(`job:${page.dataset.ticker}`); }
+      if (job.status === 'completed') { const a = node('a', ' Open saved report →'); a.href = `/reports/${job.report_id}`; status.append(a); sessionStorage.removeItem(`job:${document.querySelector('meta[name="csrf-token"]').content}:${page.dataset.ticker}`); }
       else if (['queued', 'running'].includes(job.status)) setTimeout(() => followJob(identity), 1800);
     } catch (e) { status.textContent = e.message; }
   }
-  const existingJob = $('#job-status')?.dataset.job ?? sessionStorage.getItem(`job:${page.dataset.ticker}`); if (existingJob) followJob(existingJob);
+  const existingJob = $('#job-status')?.dataset.job ?? sessionStorage.getItem(`job:${document.querySelector('meta[name="csrf-token"]').content}:${page.dataset.ticker}`); if (existingJob) followJob(existingJob);
 }
 if (page?.dataset.page === 'profile') {
   let ticker;

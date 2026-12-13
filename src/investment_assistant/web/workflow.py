@@ -42,12 +42,20 @@ class Workflow:
         self.research_factory = research_factory
         self.reasoner_factory = reasoner_factory
 
+    def ai_profile(self, ticker, shared):
+        if hasattr(self.store, "owner") and not shared.get("ai_opt_in"):
+            from investment_assistant.domain.profile import InvestorProfile
+            return InvestorProfile(ticker=ticker)
+        return effective_profile(ticker, shared, self.profiles.load(ticker))
+
     def context(self, ticker):
         shared = self.store.get("questionnaire", {})
-        explicit = self.profiles.load(ticker)
-        effective = effective_profile(ticker, shared, explicit)
+        effective = self.ai_profile(ticker, shared)
+        allowed = not hasattr(self.store, "owner") or shared.get("ai_opt_in")
+        if not allowed:
+            shared = {}
         selected = []
-        for note in self.store.all("notes"):
+        for note in (self.store.all("notes") if allowed else []):
             report = self.store.read("reports", note["report_id"])
             if note["included"] and note["text"].strip() and report and report["ticker"] == ticker:
                 selected.append({"report_version": note["report_id"], "section": note["section"],
@@ -75,8 +83,7 @@ class Workflow:
         research = service.prepare(ticker)
         context = self.context(ticker)
         state_digest = self.state_digest(ticker)
-        profiles = EffectiveProfiles(effective_profile(
-            ticker, self.store.get("questionnaire", {}), self.profiles.load(ticker)))
+        profiles = EffectiveProfiles(self.ai_profile(ticker, self.store.get("questionnaire", {})))
         deep = DeepReportService(self.root / "reports", profiles).prepare(research)
         if prefs["preset"] == "news":
             request = json.loads(DailyNewsReportService(

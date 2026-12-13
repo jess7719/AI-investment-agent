@@ -103,3 +103,25 @@ These tests cover saved workspace data, rollback, concurrent single-submission j
 claims, company-directory search, dataset lineage, writer leases, provider-credit
 limits, restart persistence, and safe SQLite import. They refuse non-local test
 administrator hosts and delete only the disposable databases they create.
+
+## EquitySift hosted sign-in
+
+Every hosted user signs in by magic link. No email inherits the old workspace.
+Back up PostgreSQL, profiles/accounts, the environment and proxy configuration.
+
+Set EQUITYSIFT_LOGIN_ENABLED=true, EQUITYSIFT_MAGIC_ENABLED=true and
+EQUITYSIFT_LOGIN_HOST=equitysift.online. Provide the v2 checkbox keys
+EQUITYSIFT_RECAPTCHA_SITE_KEY and EQUITYSIFT_RECAPTCHA_SECRET_KEY, random
+EQUITYSIFT_SESSION_SECRET (32 bytes or more) and RESEND_API_KEY via the
+service environment. Disable click and open tracking in Resend.
+
+Use one worker and trust only the loopback proxy. Overwrite X-Forwarded-For
+with the peer IP, X-Forwarded-Proto with the scheme and X-EquitySift-Require-Login
+with 1. Check application login locally before disabling Basic authentication
+on the public site. Validate Nginx and verify protected pages redirect to
+login. For rollback protect the site before restoring previous code.
+
+All users receive the same limits. EQUITYSIFT_DAILY_REPORTS_PER_USER defaults
+to 3 and EQUITYSIFT_DAILY_REPORTS_TOTAL defaults to 30. Both count new jobs,
+including failures, per UTC day. Zero pauses generation. The server OpenAI
+account pays for usage. Reports and notes are scoped by account.

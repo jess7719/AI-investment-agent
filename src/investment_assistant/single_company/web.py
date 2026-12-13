@@ -4,6 +4,8 @@ from typing import Literal
 
 from fastapi import HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
 
 from .analysis import current_report
 from .config import CompanyConfig
@@ -11,6 +13,14 @@ from .storage import CompanyStore
 from .directory import Directory, PILOT
 from .facade import AnalysisFacade
 from .jobs import enqueue, get_job
+
+
+class DirectoryQuery(BaseModel):
+    q: str = Field(default="", max_length=100)
+    filter: Literal["all", "ready", "saved"] = "all"
+    cursor: str | None = Field(default=None, max_length=1024)
+    limit: int = Field(default=50, ge=1, le=100)
+    saved: list[str] = Field(default_factory=list, max_length=200)
 
 
 def mount_company(app, root, page, *, store=None, config=None):
@@ -54,6 +64,14 @@ def mount_company(app, root, page, *, store=None, config=None):
                    cursor: str | None = Query(None, max_length=1024), limit: int = Query(50, ge=1, le=100),
                    saved: str = Query("", max_length=12000)):
         return directory.search(q, filter, cursor, limit, saved.split(",") if saved else ())
+
+    @app.post("/api/securities/search")
+    def search_directory(query: DirectoryQuery):
+        # Keep search terms and private lists out of access log URLs.
+        if any(len(sid) > 128 for sid in query.saved):
+            raise HTTPException(422, "Invalid company identifier.")
+        return directory.search(query.q, query.filter, query.cursor, query.limit,
+                                query.saved if query.filter == "saved" else ())
 
     @app.get("/api/securities/{sid}")
     def security(sid: str):

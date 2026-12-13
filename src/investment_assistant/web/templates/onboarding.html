@@ -8,13 +8,14 @@
   <div class="onboarding-layout">
     <aside class="steps-panel"><p class="eyebrow">GETTING STARTED</p><ol id="step-list">
     {% for step in steps %}<li data-step-index="{{ loop.index0 }}"><span>{{ loop.index }}</span>{{ step.title }}</li>{% endfor %}
-    </ol><div class="privacy-note"><span aria-hidden="true">◇</span><strong>Private by default</strong><p>Stored locally. Before any paid analysis, you can review the personal context that will be sent.</p></div>
+    </ol><div class="privacy-note"><span aria-hidden="true">◇</span><strong>Private by default</strong><p>Answers are saved as you go. Review the context before confirming any OpenAI report.</p></div>
     <a href="/history">Read existing reports →</a></aside>
     <section class="question-panel" aria-labelledby="step-heading">
-      <div class="step-meta"><span id="step-count">Step 1 of 5</span><span id="save-status" aria-live="polite">Progress saved on this computer</span></div>
+      <div class="step-meta"><span id="step-count">Step 1 of 5</span><span id="save-status" aria-live="polite">Progress saved in your workspace</span></div>
       <progress id="progress" max="5" value="1" aria-label="Questionnaire progress"></progress>
       <h2 id="step-heading" tabindex="-1"></h2><p id="step-description" class="muted"></p>
       <form id="questionnaire"><div id="questions"></div>
+      {% if private %}<label class="consent"><input type="checkbox" id="ai-choice" {% if shared.get("ai_opt_in") %}checked{% endif %}>Use my answers, investment profile and selected notes for personalised reports. When I confirm a report, OpenAI may receive my income range, savings, budget, employment and risk preferences. Leave unchecked for general research. Change this in Profile at any time.</label>{% endif %}
       <div class="wizard-actions"><button type="button" class="secondary" id="back">← Back</button><button type="submit" id="next">Next step →</button></div></form>
       <button type="button" id="skip" class="text-button">Explore without personalisation</button>
     </section>
