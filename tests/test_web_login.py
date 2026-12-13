@@ -21,6 +21,8 @@ def sign_in(tmp_path, monkeypatch):
     }.items():
         monkeypatch.setenv("EQUITYSIFT_" + name, value)
     monkeypatch.setenv("FIELDNOTE_ALLOWED_HOSTS", "equitysift.online")
+    monkeypatch.setenv("EQUITYSIFT_MAGIC_ENABLED", "true")
+    monkeypatch.setenv("RESEND_API_KEY", "test-only")
     redeemed = set()
     sent = []
     async_client = httpx.AsyncClient
@@ -50,9 +52,7 @@ def sign_in(tmp_path, monkeypatch):
             sent.append(message["text"].splitlines()[1])
             return httpx.Response(200, json={"id": "test"})
 
-        assert str(request.url) == "http://127.0.0.1:8001/"
-        return httpx.Response(200 if request.headers["Authorization"] ==
-                              "Basic ZmllbGRub3RlOnBhc3N3b3Jk" else 401)
+        pytest.fail("Unexpected upstream request")
 
     def with_transport(**options):
         return async_client(transport=httpx.MockTransport(upstream), **options)
@@ -66,11 +66,21 @@ def sign_in(tmp_path, monkeypatch):
         yield client, redeemed
 
 
-def submit(client, token="", password="password", destination="/research/NVDA"):
-    return client.post("/login", headers={"Origin": ORIGIN}, data={
-        "g-recaptcha-response": token, "username": "fieldnote",
-        "password": password, "next": destination,
-    })
+def submit(client, token=""):
+    return magic_submit(client, action="email", email="user@example.com",
+                        **{"g-recaptcha-response": token})
+
+
+def test_no_password_or_legacy_session(sign_in):
+    from itsdangerous import URLSafeTimedSerializer
+
+    client, _ = sign_in
+    page = client.get("/login?password=1")
+    assert "Send magic link" in page.text and "password" not in page.text.lower()
+    assert magic_submit(client, username="legacy", password="test").status_code == 400
+    signer = URLSafeTimedSerializer("local-signing-secret-for-tests-only", salt="equitysift-login")
+    client.cookies.set(COOKIE, signer.dumps("workspace"))
+    assert client.get("/history").status_code == 303
 
 
 def test_login_flow_and_existing_routes(sign_in):
@@ -79,7 +89,7 @@ def test_login_flow_and_existing_routes(sign_in):
     assert protected.status_code == 303
     assert protected.headers["location"].startswith("/login?")
     page = client.get(protected.headers["location"])
-    assert page.text.index('type="password"') < page.text.index("g-recaptcha")
+    assert page.text.index('type="email"') < page.text.index("g-recaptcha")
     assert page.text.index("g-recaptcha") < page.text.index('type="submit"')
     assert "fake-secret-key" not in page.text
     assert "fake-site-key" in page.text
@@ -89,9 +99,10 @@ def test_login_flow_and_existing_routes(sign_in):
     assert client.post("/api/onboarding", json={}).status_code == 403
     no_origin = client.post("/login", data={"g-recaptcha-response": "good"})
     assert no_origin.status_code == 403
-    success = submit(client, "good")
+    assert submit(client, "good").status_code == 200
+    success = magic_submit(client, action="confirm", ticket=client.sent[0].split("#")[1])
     assert success.status_code == 303
-    assert success.headers["location"] == "/research/NVDA"
+    assert success.headers["location"] == "/"
     session = next(value for value in success.headers.get_list("set-cookie")
                    if value.startswith(COOKIE + "="))
     assert "Secure" in session and "HttpOnly" in session
@@ -104,14 +115,13 @@ def test_rejections_and_provider_outage(sign_in):
     assert submit(client).status_code == 400
     assert submit(client, "invalid").status_code == 400
     assert submit(client, "wrong-host").status_code == 400
-    assert submit(client, "spent", password="wrong").status_code == 401
+    assert submit(client, "spent").status_code == 200
     assert b"spent" in redeemed
     assert submit(client, "spent").status_code == 400
     outage = submit(client, "outage")
     assert outage.status_code == 503
     assert "reload and try again" in outage.text
     assert COOKIE not in client.cookies
-    assert submit(client, "new", destination="//example.org").headers["location"] == "/"
 
 
 def test_rate_limit_uses_the_connection_address(sign_in):

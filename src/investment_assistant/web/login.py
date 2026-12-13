@@ -1,6 +1,5 @@
-"""Browser sign-in backed by the existing Nginx password file."""
+"""Passwordless email sign-in for all hosted accounts."""
 
-import base64
 import os
 import re
 import secrets
@@ -18,7 +17,6 @@ from .magic import EMAIL, Magic
 COOKIE = "__Host-equitysift_session"
 SESSION_AGE = 8 * 60 * 60
 VERIFY_URL = "https://www.google.com/recaptcha/api/siteverify"
-PASSWORD_URL = "http://127.0.0.1:8001/"
 RETRY = "Verification is temporarily unavailable. Please reload and try again."
 
 
@@ -60,15 +58,15 @@ class Login:
         if site_key.startswith("6LeIxAcT") or secret_key.startswith("6LeIxAcT"):
             raise RuntimeError("reCAPTCHA test keys cannot be used by the hosted login.")
         login = cls(hostname.lower(), site_key, secret_key, signing_key)
-        if enabled:
-            login.magic = Magic(store, login.hostname)
+        if not enabled:
+            raise RuntimeError("Hosted sign-in requires magic links.")
+        login.magic = Magic(store, login.hostname)
         return login
 
     def identity(self, request):
         try:
             value = self.sessions.loads(request.cookies.get(COOKIE, ""), max_age=SESSION_AGE)
-            if value == "workspace" or (self.magic and isinstance(value, str)
-                                        and re.fullmatch("[0-9a-f]{32}", value)):
+            if isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value):
                 return value
         except BadData:
             return None
@@ -77,7 +75,7 @@ class Login:
         return bool(self.identity(request))
 
     def permit(self, ip):
-        # One Uvicorn worker. Count every submission before contacting either verifier.
+        # One Uvicorn worker. Count every submission before contacting the verification service.
         now = int(time.monotonic())
         if len(self.attempts) >= 4096:
             self.attempts = {
@@ -109,23 +107,12 @@ class Login:
             raise ValueError("Verification service error")
         return result["success"] and result.get("hostname") == self.hostname
 
-    async def password_valid(self, username, password):
-        credentials = base64.b64encode(f"{username}:{password}".encode()).decode()
-        async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
-            response = await client.get(PASSWORD_URL, headers={
-                "Authorization": f"Basic {credentials}",
-            })
-        if response.status_code not in (200, 401):
-            raise ValueError("Invalid password verifier response")
-        return response.status_code == 200
-
     def page(self, request, templates, destination, message="", status=200):
         nonce = secrets.token_urlsafe(24)
         response = templates.TemplateResponse(request=request, name="login.html", context={
             "site_key": self.site_key, "destination": destination, "message": message,
-            "nonce": nonce, "magic": bool(self.magic),
+            "nonce": nonce,
             "confirm": bool(self.magic and request.method == "GET" and "confirm" in request.query_params),
-            "email_mode": bool(self.magic and "password" not in request.query_params),
         }, status_code=status)
         response.headers["Content-Security-Policy"] = (
             f"default-src 'none'; script-src 'nonce-{nonce}' 'strict-dynamic' "
@@ -179,6 +166,8 @@ class Login:
             if owner:
                 return self.signed_in("/", owner)
             return self.page(request, templates, "/", "This link is invalid or expired. Request another.", 400)
+        if action != "email":
+            return Response(status_code=400)
         token = form.get("g-recaptcha-response", [""])[0]
         if not token or len(token) > 8192:
             return self.page(request, templates, destination, "Complete the verification and try again.", 400)
@@ -187,29 +176,15 @@ class Login:
                 return self.page(request, templates, destination, "Verification failed or expired. Please try again.", 400)
         except (httpx.HTTPError, ValueError, TypeError):
             return self.page(request, templates, destination, RETRY, 503)
-        if self.magic and action == "email":
-            email = form.get("email", [""])[0].strip().lower()
-            if len(email) > 254 or not EMAIL.fullmatch(email):
-                return self.page(request, templates, "/", "Enter a valid email address.", 400)
-            ticket = await run_in_threadpool(self.magic.issue, email, request.client.host if request.client else "")
-            if not ticket:
-                return self.page(request, templates, "/", "Please wait before requesting another link.", 429)
-            if not await self.magic.send(email, ticket):
-                return self.page(request, templates, "/", "Email is temporarily unavailable. Try again later.", 503)
-            return self.page(request, templates, "/", "Check your email. Your link expires in 10 minutes.")
-        username = form.get("username", [""])[0]
-        password = form.get("password", [""])[0]
-        try:
-            valid = (
-                bool(username and password) and ":" not in username
-                and len(username) <= 256 and len(password) <= 1024
-                and await self.password_valid(username, password)
-            )
-        except (httpx.HTTPError, ValueError):
-            return self.page(request, templates, destination, "Sign-in is temporarily unavailable. Please try again.", 503)
-        if not valid:
-            return self.page(request, templates, destination, "Incorrect username or password.", 401)
-        return self.signed_in(destination, "workspace")
+        email = form.get("email", [""])[0].strip().lower()
+        if len(email) > 254 or not EMAIL.fullmatch(email):
+            return self.page(request, templates, "/", "Enter a valid email address.", 400)
+        ticket = await run_in_threadpool(self.magic.issue, email, request.client.host if request.client else "")
+        if not ticket:
+            return self.page(request, templates, "/", "Please wait before requesting another link.", 429)
+        if not await self.magic.send(email, ticket):
+            return self.page(request, templates, "/", "Email is temporarily unavailable. Try again later.", 503)
+        return self.page(request, templates, "/", "Check your email. Your link expires in 10 minutes.")
 
     def signed_in(self, destination, identity):
         response = RedirectResponse(destination, status_code=303)

@@ -32,25 +32,15 @@
     {% else %}
     <form method="post" action="/login">
       <input type="hidden" name="next" value="{{ destination }}">
-      {% if email_mode %}
       <input type="hidden" name="action" value="email">
       <label for="email">Email address</label>
       <input id="email" name="email" type="email" autocomplete="email" maxlength="254" required>
       <small>New here? Confirm your email to create a private workspace.</small>
-      {% else %}
-      <label for="username">Username</label>
-      <input id="username" name="username" autocomplete="username" required>
-      <label for="password">Password</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" required>
-      {% endif %}
       <div class="g-recaptcha" data-sitekey="{{ site_key }}" data-error-callback="verificationUnavailable"></div>
       <p id="verification-outage" role="alert" hidden>Verification is temporarily unavailable. Please reload and try again.</p>
       <noscript>Enable JavaScript and reload to complete verification.</noscript>
-      <button type="submit">{{ "Send magic link" if email_mode else "Sign in" }}</button>
+      <button type="submit">Send magic link</button>
     </form>
-    {% if magic %}
-    <p><a href="{{ '/login?password=1' if email_mode else '/login' }}">{{ 'Use existing password' if email_mode else 'Use email instead' }}</a></p>
-    {% endif %}
   <script nonce="{{ nonce }}">
     function verificationUnavailable() {
       document.getElementById("verification-outage").hidden = false;

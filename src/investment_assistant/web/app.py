@@ -129,11 +129,11 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
                 return JSONResponse({"detail": "Sign-in is temporarily unavailable."},
                                     status_code=503, headers={"Cache-Control": "no-store"})
         owner = login.identity(request) if login else None
-        private = owner and owner != "workspace"
+        private = bool(owner)
         request.state.private = bool(private)
         request.state.csrf = hmac.digest(csrf.encode(), owner.encode(), "sha256").hex() if private else csrf
         active.set(Workflow(PrivateStore(store, owner), research_factory, reasoner_factory)
-                   if private else workflow)
+                   if private else (None if login else workflow))
         is_login = login is not None and request.url.path == "/login"
         if not is_login and request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = request.headers.get("origin")

@@ -104,89 +104,24 @@ claims, company-directory search, dataset lineage, writer leases, provider-credi
 limits, restart persistence, and safe SQLite import. They refuse non-local test
 administrator hosts and delete only the disposable databases they create.
 
-## EquitySift browser sign-in
+## EquitySift hosted sign-in
 
-The hosted login uses Google reCAPTCHA v2 Checkbox and the existing Nginx
-password file. The application's local workflow continues to start without
-hosted sign-in enabled. The research workspace shares saved reports, profiles,
-and other data across routes. Keep those routes behind the workspace login.
-Only health checks and packaged static files are outside the hosted login.
+Every hosted user signs in by magic link. No email inherits the old workspace.
+Back up PostgreSQL, profiles/accounts, the environment and proxy configuration.
 
-1. Verify DNS, HTTPS, the allowed hosts, the running release, and the effective
-   Nginx configuration on the existing Lightsail instance. Save root-only copies
-   of the active Nginx configuration and environment file and record the running
-   code revision. Keep the existing password file, database, and report paths.
-2. Register **reCAPTCHA v2 / “I'm not a robot” Checkbox** for
-   `equitysift.online`. Add the following to the existing root-only
-   `/etc/fieldnote.env` through a secure server session:
+Set EQUITYSIFT_LOGIN_ENABLED=true, EQUITYSIFT_MAGIC_ENABLED=true and
+EQUITYSIFT_LOGIN_HOST=equitysift.online. Provide the v2 checkbox keys
+EQUITYSIFT_RECAPTCHA_SITE_KEY and EQUITYSIFT_RECAPTCHA_SECRET_KEY, random
+EQUITYSIFT_SESSION_SECRET (32 bytes or more) and RESEND_API_KEY via the
+service environment. Disable click and open tracking in Resend.
 
-   ```dotenv
-   EQUITYSIFT_LOGIN_HOST=equitysift.online
-   EQUITYSIFT_RECAPTCHA_SITE_KEY=<Google site key>
-   EQUITYSIFT_RECAPTCHA_SECRET_KEY=<Google secret key>
-   EQUITYSIFT_SESSION_SECRET=<random secret of at least 32 characters>
-   EQUITYSIFT_LOGIN_ENABLED=true
-   ```
+Use one worker and trust only the loopback proxy. Overwrite X-Forwarded-For
+with the peer IP, X-Forwarded-Proto with the scheme and X-EquitySift-Require-Login
+with 1. Check application login locally before disabling Basic authentication
+on the public site. Validate Nginx and verify protected pages redirect to
+login. For rollback protect the site before restoring previous code.
 
-   Generate the session secret with a cryptographically secure generator, such
-   as `openssl rand -hex 32`, inside the secure server session. Never paste
-   either secret into Git or tickets. Add the domain to the existing
-   `FIELDNOTE_ALLOWED_HOSTS` list if needed, preserving existing entries.
-3. Install the new code and web dependencies into the existing release setup.
-   Install `scripts/aws/equitysift-password-verifier.conf` at the Nginx
-   `http` level and create its marker file
-   `/var/www/equitysift-auth/verified.txt` with a plain `ok` line, readable by
-   Nginx. Keep port 8001 bound to loopback. From the server, check that a request
-   without credentials returns 401 and that the existing username and password
-   return 200. Restart the application and check its `/healthz` response.
-   The standard fresh-instance installer is unnecessary for this update.
-4. In every existing Nginx HTTPS server that proxies the workspace, set
-   `auth_basic off;` after the hosted login is ready. In each workspace proxy
-   location overwrite, rather than append, the headers below. Keep the
-   existing proxy destination, host forwarding, timeouts, and TLS settings.
-
-   ```nginx
-   proxy_set_header X-EquitySift-Require-Login 1;
-   proxy_set_header X-Forwarded-For $remote_addr;
-   proxy_set_header X-Forwarded-Proto $scheme;
-   ```
-
-   Uvicorn must keep trusting only the loopback proxy. If Cloudflare proxies
-   requests, first configure Nginx real-IP handling with the current Cloudflare
-   source CIDRs and `CF-Connecting-IP` for those sources only. Never use a
-   browser-supplied forwarded IP directly. Until the proxy path is verified,
-   stick with the peer address. Login attempts are capped at 45 per minute per
-   resulting client address, in the existing single worker. If Cloudflare
-   caching is enabled, exempt workspace HTML and login from custom cache rules.
-5. Run `nginx -t` before reloading. Verify HTTPS, a protected deep link, the
-   checkbox, a missing-token POST, a real sign-in with an authorized account,
-   and an ordinary static asset in a fresh browser. Check that no protected
-   page is reachable using the old Basic Authorization header alone. Rotate
-   `EQUITYSIFT_SESSION_SECRET` and restart when existing sessions need
-   invalidating, including after a credential rotation.
-
-To roll back, restore the prior Nginx config with Basic Auth first, run
-`nginx -t`, and reload. Then restore the prior app release and environment
-and restart `fieldnote`. Verify HTTPS, the original Basic Auth prompt, and
-`/healthz`. There are no schema changes or account migrations to revert.
-
-### Private email accounts
-
-Apply the hosted sign-in setup above first. Keep the original password
-verifier for the operator. In the service environment set RESEND_API_KEY
-to a sending-only key for equitysift.online and EQUITYSIFT_MAGIC_ENABLED=true.
-Disable click and open tracking in Resend. Use HTTPS on equitysift.online.
-Restart fieldnote and test with two separate mailboxes, including sign-out,
-replay rejection and isolation of onboarding and saved companies. Check the
-message headers for SPF, DKIM and DMARC and verify inbox placement separately.
-
-This feature adds email_accounts, private_items, login_links and login_requests
-in the workspace database. The original workspace stays separate. Back up
-profiles/accounts alongside PostgreSQL. The email hash links returning users
-to a stable account. All verified mailboxes can register. AI reports use the server's OpenAI account after user confirmation.
-No customer payments are collected. Email accounts default to 3 new jobs per
-user and 30 combined per UTC day. Configure EQUITYSIFT_DAILY_REPORTS_PER_USER
-and EQUITYSIFT_DAILY_REPORTS_TOTAL as nonnegative integers. Zero pauses
-generation for email accounts. Limits count requests including failures,
-not currency. Operator jobs use the original separate workflow. To suspend email access set EQUITYSIFT_MAGIC_ENABLED=false
-and restart. Retain the new tables and account directories during rollback.
+All users receive the same limits. EQUITYSIFT_DAILY_REPORTS_PER_USER defaults
+to 3 and EQUITYSIFT_DAILY_REPORTS_TOTAL defaults to 30. Both count new jobs,
+including failures, per UTC day. Zero pauses generation. The server OpenAI
+account pays for usage. Reports and notes are scoped by account.
