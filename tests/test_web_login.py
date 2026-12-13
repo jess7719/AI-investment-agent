@@ -316,3 +316,21 @@ def test_private_generation_limits_and_recovery(email_login, monkeypatch):
     with store.connection() as db:
         db.execute("UPDATE private_items SET created='2000-01-01' WHERE kind='jobs'")
     assert a.claim({**prep, "fingerprint": "other"})[1]
+
+
+def test_native_forms_preserve_origin_and_reject_foreign_posts(sign_in):
+    client, redeemed = sign_in
+    for path in ("/login", "/login?confirm=1"):
+        assert client.get(path).headers["referrer-policy"] == "same-origin"
+    for origin in ("null", "https://other.example"):
+        for action in ("email", "confirm", "logout"):
+            response = client.post("/login", headers={"Origin": origin},
+                                   data={"action": action, "g-recaptcha-response": "valid"})
+            assert response.status_code == 403
+    assert not redeemed and not client.sent
+    assert submit(client, "valid").status_code == 200
+    ticket = client.sent[0].split("#")[1]
+    assert magic_submit(client, action="confirm", ticket=ticket).status_code == 303
+    assert client.get("/onboarding").headers["referrer-policy"] == "same-origin"
+    assert magic_submit(client, action="logout").status_code == 303
+    assert COOKIE not in client.cookies

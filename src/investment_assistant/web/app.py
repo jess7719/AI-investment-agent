@@ -147,7 +147,9 @@ def create_app(root: Path = PROJECT_ROOT, *, research_factory=None, reasoner_fac
                     if login is not None else await call_next(request))
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
+        # A no-referrer document can send Origin: null on native POST forms.
+        # Preserve same-site form origins without sending referrers off-site.
+        response.headers["Referrer-Policy"] = "same-origin" if login else "no-referrer"
         response.headers.setdefault("Content-Security-Policy", (
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
             "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"))
